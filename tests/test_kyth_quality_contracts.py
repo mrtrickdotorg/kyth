@@ -8,6 +8,18 @@ ROOT = Path(__file__).resolve().parents[1]
 # both name it. `kyth-welcome-launch` is the supported native launcher and is
 # intentionally exempt, so the lookahead keeps it out of the match.
 RETIRED_HUB_ENTRY_POINT = re.compile(r"kyth_welcome|kyth-welcome(?!-launch)")
+# The Python Hub page modules (`page_gaming.py`) went with that tree, so a doc
+# that names one reads as live code unless the module still exists here.
+PAGE_MODULE = re.compile(r"\bpage_([a-z0-9_]+)\.py\b")
+
+
+def names_retired_hub(line, live_pages):
+    """True when a line names the retired Python/Qt Hub or one of its pages."""
+    if RETIRED_HUB_ENTRY_POINT.search(line):
+        return True
+    return any(
+        f"page_{name}" not in live_pages for name in PAGE_MODULE.findall(line)
+    )
 
 class QualityContractsTests(unittest.TestCase):
     def test_quality_dependencies_are_exactly_pinned(self):
@@ -216,11 +228,20 @@ class QualityContractsTests(unittest.TestCase):
             "retired", "removed", "deleted", "historical", "former",
             "no longer", "gone", "deprecated",
         )
-        retired_path = RETIRED_HUB_ENTRY_POINT
+        live_pages = {
+            path.stem
+            for path in (ROOT / "src/kyth_shared/kyth_shared").glob("page_*.py")
+        }
+        self.assertIn("page_cluster", live_pages)
         plans = (ROOT / ".agents/plans").resolve()
-        docs = [ROOT / "AGENTS.md", ROOT / "README.md"] + sorted(
-            (ROOT / "docs").glob("*.md")
-        )
+        docs = [
+            ROOT / "AGENTS.md",
+            ROOT / "README.md",
+            # In-tree docs that describe the Hub and its Rust migration sit
+            # outside docs/, so they drift out of sight just as easily.
+            ROOT / "src/kyth-hub-web/PARITY.md",
+            ROOT / "src/kyth-shared-rs/MIGRATION.md",
+        ] + sorted((ROOT / "docs").glob("*.md"))
         self.assertGreater(len(docs), 20)
         self.assertFalse([path for path in docs if plans in path.resolve().parents])
         offenders = []
@@ -228,7 +249,7 @@ class QualityContractsTests(unittest.TestCase):
             for number, line in enumerate(
                 path.read_text(encoding="utf-8").splitlines(), 1
             ):
-                if not retired_path.search(line):
+                if not names_retired_hub(line, live_pages):
                     continue
                 if any(marker in line.lower() for marker in markers):
                     continue
@@ -257,6 +278,13 @@ class QualityContractsTests(unittest.TestCase):
         ):
             with self.subTest(current=current):
                 self.assertIsNone(RETIRED_HUB_ENTRY_POINT.search(current))
+        # Page modules only count once they are gone from the live tree.
+        self.assertTrue(
+            names_retired_hub("Python `page_gaming.py` composes mixins", {"page_cluster"})
+        )
+        self.assertFalse(
+            names_retired_hub("`page_cluster.py` groups tunable slices", {"page_cluster"})
+        )
 
     def test_retired_python_hub_package_has_no_source_files(self):
         self.assertFalse(
