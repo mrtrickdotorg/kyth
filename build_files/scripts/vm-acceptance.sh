@@ -12,7 +12,7 @@ Usage: vm-acceptance.sh --iso PATH [--update-ref IMAGE] [--artifacts DIR]
                         [--timeout-minutes N] [--allow-tcg] [--network-check]
                         [--installer-daemon] [--secure-boot] [--windows]
 
-Without --update-ref, validates live boot, bundled-image installation, and the
+Without --update-ref, validates live boot, pinned-source installation, and the
 first installed boot. With --update-ref, also stages that image, boots it,
 stages rollback, and verifies the original digest after the rollback boot.
 

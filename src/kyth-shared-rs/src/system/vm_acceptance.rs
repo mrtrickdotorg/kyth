@@ -398,6 +398,24 @@ pub fn source_ref_from_env(contents: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Directory of the bundled OCI layout when the pinned source uses the
+/// local `oci:` transport (the offline ISO's embedded payload), else
+/// None. Registry sources are fetched at install time, so they have no
+/// on-media directory to check. The ref form is `oci:<path>` or
+/// `oci:<path>:<tag>`; shipped payload paths never contain a ':'.
+pub fn oci_layout_dir(source_ref: &str) -> Option<PathBuf> {
+    let rest = source_ref.strip_prefix("oci:")?;
+    let path = match rest.rsplit_once(':') {
+        Some((path, _tag)) => path,
+        _ => rest,
+    };
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
 /// The install source must come from the pin the image build wrote,
 /// never from a hardcoded registry reference: a floating tag could
 /// resolve to a different image than the one the live media was built
@@ -438,12 +456,6 @@ fn install_from_live_iso() -> io::Result<()> {
             "acceptance disk symlink did not resolve to a block device",
         ));
     }
-    if !Path::new("/usr/share/kyth/image").is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "bundled OCI image is missing from live media",
-        ));
-    }
     let reference = update_ref();
     if !valid_update_ref(&reference) {
         return Err(io::Error::other(
@@ -456,6 +468,19 @@ fn install_from_live_iso() -> io::Result<()> {
         return Err(io::Error::other(
             "installer source image reference contains unsupported characters",
         ));
+    }
+    // The install source is whatever the media pins: a registry ref the
+    // install fetches (live ISO), or an embedded OCI layout whose
+    // directory must actually be on the media (offline ISO). The old
+    // hardcoded /usr/share/kyth/image check predated both designs and
+    // failed every live-media run once the guest really executed.
+    if let Some(layout_dir) = oci_layout_dir(&source_ref) {
+        if !layout_dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "bundled OCI image is missing from live media",
+            ));
+        }
     }
     emit("INSTALL_STARTED", target.display().to_string());
     run_logged(
@@ -1778,6 +1803,25 @@ mod tests {
             Some("ghcr.io/mrtrickdotorg/kyth:testing".into())
         );
         assert_eq!(source_ref_from_env("KYTH_SOURCE_IMAGE=\n"), None);
+    }
+
+    #[test]
+    fn resolves_oci_layout_dir_only_for_local_sources() {
+        assert_eq!(
+            oci_layout_dir("oci:/usr/lib/kyth/payload:testing"),
+            Some(PathBuf::from("/usr/lib/kyth/payload"))
+        );
+        assert_eq!(
+            oci_layout_dir("oci:/usr/lib/kyth/payload"),
+            Some(PathBuf::from("/usr/lib/kyth/payload"))
+        );
+        assert_eq!(
+            oci_layout_dir("docker://ghcr.io/mrtrickdotorg/kyth@sha256:abc"),
+            None
+        );
+        assert_eq!(oci_layout_dir("ghcr.io/mrtrickdotorg/kyth:testing"), None);
+        assert_eq!(oci_layout_dir("oci:"), None);
+        assert_eq!(oci_layout_dir("oci::testing"), None);
     }
 
     #[test]
