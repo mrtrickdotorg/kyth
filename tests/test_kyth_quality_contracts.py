@@ -4,6 +4,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Retired Hub entry point: the bare console script and the Python package tree
+# both name it. `kyth-welcome-launch` is the supported native launcher and is
+# intentionally exempt, so the lookahead keeps it out of the match.
+RETIRED_HUB_ENTRY_POINT = re.compile(r"kyth_welcome|kyth-welcome(?!-launch)")
+
 class QualityContractsTests(unittest.TestCase):
     def test_quality_dependencies_are_exactly_pinned(self):
         # requirements-validation.txt pins PyYAML for validate.sh's composite
@@ -211,7 +216,7 @@ class QualityContractsTests(unittest.TestCase):
             "retired", "removed", "deleted", "historical", "former",
             "no longer", "gone", "deprecated",
         )
-        retired_path = re.compile(r"kyth_welcome|kyth-welcome/")
+        retired_path = RETIRED_HUB_ENTRY_POINT
         plans = (ROOT / ".agents/plans").resolve()
         docs = [ROOT / "AGENTS.md", ROOT / "README.md"] + sorted(
             (ROOT / "docs").glob("*.md")
@@ -232,6 +237,26 @@ class QualityContractsTests(unittest.TestCase):
                     continue
                 offenders.append(f"{path.name}:{number}: {line.strip()}")
         self.assertEqual([], offenders, "living docs name the retired Hub without a historical marker")
+
+    def test_retired_hub_matcher_spares_the_launcher(self):
+        # A bare kyth-welcome is the retired console script, so it has to match;
+        # kyth-welcome-launch is installed today, so it must not.
+        for retired in (
+            "kyth-welcome",
+            "/usr/bin/kyth-welcome",
+            "`kyth-welcome --page updates`",
+            "src/kyth-welcome/kyth_welcome/page_registry.py",
+            "kyth_welcome.page_registry",
+        ):
+            with self.subTest(retired=retired):
+                self.assertIsNotNone(RETIRED_HUB_ENTRY_POINT.search(retired))
+        for current in (
+            "kyth-welcome-launch",
+            "/usr/bin/kyth-welcome-launch",
+            "the `kyth-welcome-launch` compatibility boundary",
+        ):
+            with self.subTest(current=current):
+                self.assertIsNone(RETIRED_HUB_ENTRY_POINT.search(current))
 
     def test_retired_python_hub_package_has_no_source_files(self):
         self.assertFalse(

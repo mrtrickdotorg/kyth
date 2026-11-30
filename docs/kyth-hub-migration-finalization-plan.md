@@ -211,7 +211,7 @@ Tauri-only. Installed-image/user acceptance was waived for this cutover.
   React route manifest and a packaging-only generator (2026-09-02).
 
 Exit criteria: a clean image has one System Hub desktop entry and one launch
-implementation; no normal user path starts `kyth-welcome`.
+implementation; no normal user path starts the retired `kyth-welcome`.
 
 ### Phase 4 — Retire the Python/Qt UI package
 
@@ -391,7 +391,7 @@ paths.
 |---|---|---|
 | P0 | Complete installed-image Hub acceptance on testing and stable images. | 2 (local install-only pass; testing/stable and lifecycle coverage remain open) |
 | P0 | Keep the native Rust `kyth-welcome-launch` compatibility boundary free of Python fallback behavior. | 3 (complete 2026-09-08) |
-| P0 | Replace update-notification launches of `kyth-welcome --page updates` (normal path now uses the wrapper). | 3 (complete 2026-09-02; image verification waived) |
+| P0 | Replace update-notification launches of the retired `kyth-welcome --page updates` (normal path now uses the wrapper). | 3 (complete 2026-09-02; image verification waived) |
 | P0 | Prove second-launch focus and page forwarding in a real session. | 2 (local pass; promoted-image repeat remains open) |
 | P0 | Validate privileged actions, secret redaction, and bounded failures on the image. | 2, 6 (local pass; promoted-image repeat remains open) |
 | P0 | Run the exact-image Phase 6 security review and rollback drill. | 6 (open) |
