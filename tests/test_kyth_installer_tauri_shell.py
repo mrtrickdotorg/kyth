@@ -141,8 +141,10 @@ class InstallerTauriShellTests(unittest.TestCase):
         # Parsing only `data:` lines discarded that answer and left the
         # install screen at 0 % with no message, so the status must be read
         # before any event.
-        self.assertIn("let status = status_line", stream)
-        self.assertLess(stream.index("let status = status_line"), stream.index('strip_prefix("data: ")'))
+        head = rust.split("fn read_response_head(", 1)[1].split("\nfn ", 1)[0]
+        self.assertIn("let status = status_line", head)
+        self.assertIn("read_response_head(HeadPolicy::STREAM", stream)
+        self.assertLess(stream.index("let status = head.status"), stream.index('strip_prefix("data: ")'))
         self.assertIn("if status != 200 {", stream)
         self.assertIn("return Err(stream_refusal_message(", stream)
         self.assertIn("&String::from_utf8_lossy(&body)", stream)

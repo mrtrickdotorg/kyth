@@ -207,6 +207,14 @@ else
 		echo "Installer shell transport tests failed" >&2
 		exit 1
 	}
+	# Both transports frame their answer with the same response-head parser.
+	# Pin its own boundaries (status, Content-Length, truncation, header cap)
+	# so the shared framing is exercised directly, not only through the stream.
+	# Pure: no display, daemon or root.
+	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-shell response_head_tests) || {
+		echo "Installer shell response-head tests failed" >&2
+		exit 1
+	}
 	# The legacy Slint client shares the stream contract in kyth-shared: a
 	# refused (403 stale session, 503 slots full) or truncated stream must reach
 	# the window instead of leaving it at 0 %. Filtered to these tests for the

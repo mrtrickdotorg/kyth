@@ -251,38 +251,142 @@ fn socket_path(value: &InstallerConnection) -> Result<&str, String> {
         .ok_or_else(|| "installer socket path is missing".to_string())
 }
 
-fn read_http_response<R: Read>(stream: R) -> Result<InstallerResponse, String> {
-    let mut reader = BufReader::new(stream);
+/// Which part of an HTTP response head a line belongs to.
+#[derive(Debug, Clone, Copy)]
+enum HeadStage {
+    StatusLine,
+    Headers,
+}
+
+/// How a response framed its body. A malformed length stays distinct from an
+/// absent one: a one-shot request must reject it, while the event stream only
+/// uses the value to bound a refusal body.
+#[derive(Debug, Clone, Copy)]
+enum ContentLength {
+    Absent,
+    Known(usize),
+    Malformed,
+}
+
+/// The status line and headers both transports open with.
+#[derive(Debug)]
+struct ResponseHead {
+    status: u16,
+    content_length: ContentLength,
+}
+
+/// Why a response head could not be read.
+#[derive(Debug)]
+enum HeadError {
+    /// The transport failed; the message is already worded by the caller.
+    Read(String),
+    /// The peer closed before sending a status line.
+    ClosedBeforeStatus,
+    /// The peer closed while sending headers; carries the status already read.
+    ClosedDuringHeaders(u16),
+    /// The status line carried no numeric status code.
+    InvalidStatus(String),
+    /// A `Content-Length` that is not a number (one-shot framing only).
+    InvalidContentLength(u16),
+    /// More header lines than the caller's policy allows.
+    TooManyHeaders(u16),
+}
+
+/// The most header lines the event stream accepts. The daemon's `send_error`
+/// pages send a handful; a peer that keeps writing header lines is wedged,
+/// not verbose.
+const MAX_RESPONSE_HEADERS: usize = 64;
+
+/// Framing differences between the two readers. The one-shot path has always
+/// rejected a malformed length immediately and put no ceiling on the header
+/// count; the event stream treats a malformed length as "no bounded refusal
+/// body" and caps the head so a wedged peer cannot stream headers forever.
+#[derive(Debug, Clone, Copy)]
+struct HeadPolicy {
+    max_headers: usize,
+    reject_malformed_length: bool,
+}
+
+impl HeadPolicy {
+    const REQUEST: Self = Self {
+        max_headers: usize::MAX,
+        reject_malformed_length: true,
+    };
+
+    const STREAM: Self = Self {
+        max_headers: MAX_RESPONSE_HEADERS,
+        reject_malformed_length: false,
+    };
+}
+
+/// Read one line: `Ok(true)` when `line` was filled, `Ok(false)` when the peer
+/// closed, `Err` when the transport failed. `policy` carries the one-shot or
+/// event-stream framing rules, while the caller owns the read policy: one-shot
+/// requests block, the stream keeps its 1 s liveness poll and stop handling.
+fn read_response_head(
+    policy: HeadPolicy,
+    mut next_line: impl FnMut(HeadStage, &mut String) -> Result<bool, String>,
+) -> Result<ResponseHead, HeadError> {
     let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|err| format!("could not read installer response: {err}"))?;
+    if !next_line(HeadStage::StatusLine, &mut status_line).map_err(HeadError::Read)? {
+        return Err(HeadError::ClosedBeforeStatus);
+    }
     let status = status_line
         .split_whitespace()
         .nth(1)
-        .ok_or_else(|| "installer returned an invalid HTTP status".to_string())?
-        .parse::<u16>()
-        .map_err(|_| "installer returned an invalid HTTP status".to_string())?;
-    let mut content_length = None;
-    loop {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|err| format!("could not read installer headers: {err}"))?;
-        if line == "\r\n" || line == "\n" {
-            break;
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| HeadError::InvalidStatus(status_line.trim().to_string()))?;
+    let mut content_length = ContentLength::Absent;
+    let mut header_line = String::new();
+    for _ in 0..policy.max_headers {
+        if !next_line(HeadStage::Headers, &mut header_line).map_err(HeadError::Read)? {
+            return Err(HeadError::ClosedDuringHeaders(status));
         }
-        if let Some(value) = line.strip_prefix("Content-Length:") {
-            content_length = Some(
-                value
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| "invalid installer response length".to_string())?,
-            );
+        if header_line.trim().is_empty() {
+            return Ok(ResponseHead {
+                status,
+                content_length,
+            });
         }
+        if let Some(value) = header_line.trim().strip_prefix("Content-Length:") {
+            content_length = match value.trim().parse::<usize>() {
+                Ok(length) => ContentLength::Known(length),
+                Err(_) if policy.reject_malformed_length => {
+                    return Err(HeadError::InvalidContentLength(status))
+                }
+                Err(_) => ContentLength::Malformed,
+            };
+        }
+        header_line.clear();
     }
-    let length =
-        content_length.ok_or_else(|| "installer response had no bounded body".to_string())?;
+    Err(HeadError::TooManyHeaders(status))
+}
+
+fn read_http_response<R: Read>(stream: R) -> Result<InstallerResponse, String> {
+    let mut reader = BufReader::new(stream);
+    let head = read_response_head(HeadPolicy::REQUEST, |stage, line| {
+        let read = reader.read_line(line).map_err(|err| match stage {
+            HeadStage::StatusLine => format!("could not read installer response: {err}"),
+            HeadStage::Headers => format!("could not read installer headers: {err}"),
+        })?;
+        Ok(read > 0)
+    })
+    .map_err(|error| match error {
+        HeadError::Read(message) => message,
+        HeadError::ClosedBeforeStatus => "installer returned an invalid HTTP status".to_string(),
+        HeadError::ClosedDuringHeaders(_) => {
+            "could not read installer headers: installer response ended before its headers"
+                .to_string()
+        }
+        HeadError::InvalidStatus(_) => "installer returned an invalid HTTP status".to_string(),
+        HeadError::InvalidContentLength(_) => "invalid installer response length".to_string(),
+        HeadError::TooManyHeaders(_) => "installer returned too many response headers".to_string(),
+    })?;
+    let length = match head.content_length {
+        ContentLength::Known(length) => length,
+        ContentLength::Malformed => return Err("invalid installer response length".to_string()),
+        ContentLength::Absent => return Err("installer response had no bounded body".to_string()),
+    };
     if length > MAX_RESPONSE_BYTES {
         return Err("installer response exceeded the size limit".to_string());
     }
@@ -292,7 +396,10 @@ fn read_http_response<R: Read>(stream: R) -> Result<InstallerResponse, String> {
         .map_err(|err| format!("could not read installer response body: {err}"))?;
     let body =
         String::from_utf8(body).map_err(|_| "installer response was not UTF-8".to_string())?;
-    Ok(InstallerResponse { status, body })
+    Ok(InstallerResponse {
+        status: head.status,
+        body,
+    })
 }
 
 fn response_timeout(path: &str) -> Duration {
@@ -399,6 +506,21 @@ fn read_stream_line<R: BufRead>(
     }
 }
 
+/// The end of the event stream. A deliberate stop (cancel or re-subscribe) or
+/// an install that already reported a terminal event is a clean finish;
+/// anything else is the failure the window must show instead of waiting at 0 %.
+fn stream_end_result(
+    stop: &AtomicBool,
+    finished: bool,
+    message: impl FnOnce() -> String,
+) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) || finished {
+        Ok(())
+    } else {
+        Err(message())
+    }
+}
+
 fn start_socket_stream(
     app: tauri::AppHandle,
     value: InstallerConnection,
@@ -422,66 +544,56 @@ fn start_socket_stream(
     // stale (403) or every stream slot is held (503), answering with Python's
     // send_error HTML page; a JSON `{"error": ...}` refusal is handled too.
     // Reading events without looking at the status discarded that answer.
-    let mut status_line = String::new();
-    if !read_stream_line(&mut reader, &mut status_line, &stop)? {
-        return if stop.load(Ordering::Relaxed) {
-            Ok(())
-        } else {
-            Err("The installer service closed the event stream before answering.".to_string())
-        };
-    }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| {
-            format!(
-                "The installer service returned an invalid event-stream status: {}",
-                status_line.trim()
-            )
-        })?;
-
-    let mut content_length: Option<usize> = None;
-    let mut header_line = String::new();
-    let mut header_count = 0_usize;
-    loop {
-        header_count += 1;
-        if header_count > 64 {
+    let head = match read_response_head(HeadPolicy::STREAM, |_, line| {
+        read_stream_line(&mut reader, line, &stop)
+    }) {
+        Ok(head) => head,
+        Err(HeadError::Read(message)) => return Err(message),
+        Err(HeadError::ClosedBeforeStatus) => {
+            return stream_end_result(&stop, false, || {
+                "The installer service closed the event stream before answering.".to_string()
+            });
+        }
+        Err(HeadError::ClosedDuringHeaders(status)) => {
+            return stream_end_result(&stop, false, || {
+                format!(
+                    "The installer service closed the event stream while sending its HTTP {status} response headers."
+                )
+            });
+        }
+        Err(HeadError::InvalidStatus(line)) => {
+            return Err(format!(
+                "The installer service returned an invalid event-stream status: {line}"
+            ));
+        }
+        Err(HeadError::InvalidContentLength(status)) => {
+            return Err(format!(
+                "The installer service sent an invalid Content-Length for its HTTP {status} response."
+            ));
+        }
+        Err(HeadError::TooManyHeaders(status)) => {
             return Err(format!(
                 "The installer service sent too many response headers for its HTTP {status} response."
             ));
         }
-        if !read_stream_line(&mut reader, &mut header_line, &stop)? {
-            return if stop.load(Ordering::Relaxed) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "The installer service closed the event stream while sending its HTTP {status} response headers."
-                ))
-            };
-        }
-        if header_line.trim().is_empty() {
-            break;
-        }
-        if let Some(value) = header_line.trim().strip_prefix("Content-Length:") {
-            content_length = value.trim().parse::<usize>().ok();
-        }
-        header_line.clear();
-    }
+    };
+    let status = head.status;
 
     if status != 200 {
         let mut body = Vec::new();
-        if let Some(length) = content_length.filter(|length| *length > 0 && *length <= 64 * 1024) {
-            // Take the announced length but keep whatever arrived: a short
-            // refusal body still carries the daemon's message, and read_exact
-            // would replace it with a "failed to fill whole buffer" I/O error.
-            reader
-                .by_ref()
-                .take(length as u64)
-                .read_to_end(&mut body)
-                .map_err(|err| {
-                    format!("could not read the installer stream refusal body: {err}")
-                })?;
+        if let ContentLength::Known(length) = head.content_length {
+            if length > 0 && length <= 64 * 1024 {
+                // Take the announced length but keep whatever arrived: a short
+                // refusal body still carries the daemon's message, and read_exact
+                // would replace it with a "failed to fill whole buffer" I/O error.
+                reader
+                    .by_ref()
+                    .take(length as u64)
+                    .read_to_end(&mut body)
+                    .map_err(|err| {
+                        format!("could not read the installer stream refusal body: {err}")
+                    })?;
+            }
         }
         return Err(stream_refusal_message(
             status,
@@ -510,10 +622,9 @@ fn start_socket_stream(
         }
         event_line.clear();
     }
-    if stop.load(Ordering::Relaxed) || terminal {
-        return Ok(());
-    }
-    Err("The installer event stream ended before reporting a result, so the installation may have stopped without finishing.".to_string())
+    stream_end_result(&stop, terminal, || {
+        "The installer event stream ended before reporting a result, so the installation may have stopped without finishing.".to_string()
+    })
 }
 
 #[tauri::command]
@@ -743,5 +854,159 @@ mod transport_tests {
             load_tokens_file(link.to_str().unwrap()),
             (String::new(), String::new())
         );
+    }
+}
+
+#[cfg(test)]
+mod response_head_tests {
+    use super::*;
+
+    fn head(policy: HeadPolicy, lines: &[&str]) -> Result<ResponseHead, HeadError> {
+        let mut lines = lines.iter();
+        read_response_head(policy, |_, line| {
+            let Some(next) = lines.next() else {
+                return Ok(false);
+            };
+            line.push_str(next);
+            Ok(true)
+        })
+    }
+
+    #[test]
+    fn reads_the_status_and_content_length_from_the_shared_head() {
+        let parsed = head(
+            HeadPolicy::STREAM,
+            &[
+                "HTTP/1.1 503 Service Unavailable\r\n",
+                "Content-Length: 12\r\n",
+                "Content-Type: text/html\r\n",
+                "\r\n",
+            ],
+        )
+        .expect("valid head");
+        assert_eq!(parsed.status, 503);
+        assert!(matches!(parsed.content_length, ContentLength::Known(12)));
+    }
+
+    #[test]
+    fn a_truncated_head_is_a_close_not_an_endless_header_loop() {
+        assert!(matches!(
+            head(HeadPolicy::STREAM, &[]),
+            Err(HeadError::ClosedBeforeStatus)
+        ));
+        assert!(matches!(
+            head(HeadPolicy::STREAM, &["HTTP/1.1 200 OK\r\n"]),
+            Err(HeadError::ClosedDuringHeaders(200))
+        ));
+    }
+
+    #[test]
+    fn a_malformed_length_is_not_the_same_as_an_absent_one() {
+        assert!(matches!(
+            head(
+                HeadPolicy::STREAM,
+                &["HTTP/1.1 200 OK\r\n", "Content-Length: nope\r\n", "\r\n"]
+            ),
+            Ok(ResponseHead {
+                content_length: ContentLength::Malformed,
+                ..
+            })
+        ));
+        assert!(matches!(
+            head(HeadPolicy::STREAM, &["HTTP/1.1 200 OK\r\n", "\r\n"]),
+            Ok(ResponseHead {
+                content_length: ContentLength::Absent,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_stream_cap_allows_sixty_three_headers_and_rejects_the_next() {
+        let mut allowed = vec!["HTTP/1.1 200 OK\r\n"];
+        allowed.resize(1 + MAX_RESPONSE_HEADERS - 1, "X-Filler: yes\r\n");
+        allowed.push("\r\n");
+        assert!(head(HeadPolicy::STREAM, &allowed).is_ok());
+
+        let mut flooded = vec!["HTTP/1.1 200 OK\r\n"];
+        flooded.resize(1 + MAX_RESPONSE_HEADERS, "X-Filler: yes\r\n");
+        flooded.push("\r\n");
+        assert!(matches!(
+            head(HeadPolicy::STREAM, &flooded),
+            Err(HeadError::TooManyHeaders(200))
+        ));
+    }
+
+    #[test]
+    fn a_truncated_request_head_fails_instead_of_waiting_for_headers() {
+        let error = read_http_response(std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".as_slice(),
+        ))
+        .err()
+        .expect("truncated request head must fail");
+        assert_eq!(
+            error,
+            "could not read installer headers: installer response ended before its headers"
+        );
+    }
+
+    #[test]
+    fn the_request_path_keeps_its_strict_framing() {
+        let cases = [
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n".as_slice(),
+                "invalid installer response length",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\n\r\n".as_slice(),
+                "installer response had no bounded body",
+            ),
+        ];
+        for (response, expected) in cases {
+            let error = read_http_response(std::io::Cursor::new(response))
+                .err()
+                .expect("strict request framing must fail");
+            assert_eq!(error, expected);
+        }
+
+        let oversized = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_RESPONSE_BYTES + 1
+        );
+        let error = read_http_response(std::io::Cursor::new(oversized.into_bytes()))
+            .err()
+            .expect("oversized response must fail");
+        assert_eq!(error, "installer response exceeded the size limit");
+    }
+
+    #[test]
+    fn the_request_path_is_not_bound_by_the_stream_header_cap() {
+        let mut response = String::from("HTTP/1.1 200 OK\r\n");
+        for index in 0..=MAX_RESPONSE_HEADERS {
+            response.push_str(&format!("X-Filler-{index}: yes\r\n"));
+        }
+        response.push_str("Content-Length: 2\r\n\r\n{}");
+        let parsed = read_http_response(std::io::Cursor::new(response.into_bytes()))
+            .expect("one-shot heads have no stream cap");
+        assert_eq!(parsed.body, "{}");
+    }
+
+    #[test]
+    fn a_known_length_bounds_the_request_body() {
+        let response = read_http_response(std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        ))
+        .expect("valid response");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{}");
+    }
+
+    #[test]
+    fn the_stream_end_helper_only_quietens_a_stop_or_a_finished_install() {
+        let stop = AtomicBool::new(false);
+        assert!(stream_end_result(&stop, false, || "failed".to_string()).is_err());
+        assert!(stream_end_result(&stop, true, || "failed".to_string()).is_ok());
+        let stopped = AtomicBool::new(true);
+        assert!(stream_end_result(&stopped, false, || "failed".to_string()).is_ok());
     }
 }
