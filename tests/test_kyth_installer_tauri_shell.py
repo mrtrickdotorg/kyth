@@ -117,7 +117,6 @@ class InstallerTauriShellTests(unittest.TestCase):
         # An event stream that ends without a terminal event is a failure, not
         # a clean finish; a deliberate stop (cancel or re-subscribe) is not.
         self.assertIn("stream_event_is_terminal(&event)", stream)
-        self.assertIn("if stop.load(Ordering::Relaxed) || terminal {", stream)
         self.assertIn("ended before reporting a result", stream)
         self.assertIn('Some("done" | "error")', rust)
         # The stream thread forwards the message to the webview, which shows

@@ -432,6 +432,11 @@ fn stream_refusal_message(status: u16, body: &str) -> String {
             } else {
                 detail
             }
+        })
+        // A stale session token is answered with an empty body, so name the
+        // one cause that status always means.
+        .or_else(|| {
+            (status == 403).then(|| "the installer session is no longer valid".to_string())
         });
     match detail {
         Some(detail) => {
@@ -468,7 +473,7 @@ fn start_socket_stream(
         return if stop.load(Ordering::Relaxed) {
             Ok(())
         } else {
-            Err("The installer service closed the event stream before answering. Check that kyth-installerd is running.".to_string())
+            Err("The installer service closed the event stream before answering.".to_string())
         };
     }
     let status = status_line
@@ -548,7 +553,7 @@ fn start_socket_stream(
     if stop.load(Ordering::Relaxed) || terminal {
         return Ok(());
     }
-    Err("The installer event stream ended before reporting a result, so the installation may have stopped without finishing. Check the installer log or the transaction report before retrying.".to_string())
+    Err("The installer event stream ended before reporting a result, so the installation may have stopped without finishing.".to_string())
 }
 
 #[tauri::command]

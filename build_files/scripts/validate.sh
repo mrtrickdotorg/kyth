@@ -183,9 +183,9 @@ else
 			exit 1
 		}
 	done
-	# Actually run the tests (shared-rs is the one with unit tests; the Tauri
-	# crates' tests are exercised via their build checks in CI, but compiling
-	# their test targets catches the same class of bug).
+	# Actually run the tests: shared-rs, plus the installer shell's transport
+	# tests (pure, no display, no daemon). The hub crate's tests need a display
+	# and stay compile-only here.
 	# KYTH_TEST_MODE_FORCE=1: this VM runs as root, and test_mode_active()
 	# refuses KYTH_TEST_MODE for euid 0. The FORCE override is the sanctioned
 	# test-harness path (never set in production). CI runners aren't root so
@@ -194,6 +194,14 @@ else
 	# restored modes, which needs the standard 022.
 	(umask 022 && KYTH_TEST_MODE_FORCE=1 cargo test --quiet --manifest-path src/kyth-shared-rs/Cargo.toml) || {
 		echo "Rust unit tests failed" >&2
+		exit 1
+	}
+	# The installer shell owns the authenticated event stream: a refused or
+	# truncated stream must surface to the UI instead of leaving it at 0 %.
+	# `--no-run` above only compiles these, so a behaviour regression in the
+	# transport would ship green. They need no display or daemon.
+	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-shell) || {
+		echo "Installer shell unit tests failed" >&2
 		exit 1
 	}
 fi
