@@ -180,6 +180,21 @@ class InstallerEntrypointTests(unittest.TestCase):
             )
 
         self.assertGreater(len(programs), 20, "installer programs were not discovered")
+        # Both exemption buckets switch the gate off for whatever lands in
+        # them, so pin their contents: reclassifying a required tool has to
+        # edit these lines and cannot pass silently.
+        self.assertEqual({"konsole"}, set(NOT_INSTALLED_PROGRAMS))
+        self.assertEqual(
+            {
+                "bash",
+                "bootc",
+                "coreutils",
+                "kyth-installer-exec",
+                "systemd",
+                "NetworkManager",
+            },
+            set(BASE_PROVIDED_PROGRAMS.values()),
+        )
         mapping = {**PROGRAM_PACKAGES, **BASE_PROVIDED_PROGRAMS, **NOT_INSTALLED_PROGRAMS}
         unmapped = sorted(programs - set(mapping))
         self.assertEqual(
