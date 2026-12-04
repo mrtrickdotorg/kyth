@@ -36,23 +36,34 @@ fn refusal_detail(status: u16, body: &str) -> Option<String> {
     json_detail(body)
         .or_else(|| plain_detail(body))
         .or_else(|| status_detail(status).map(str::to_string))
-        .map(|detail| limit(detail, 300))
 }
 
 fn json_detail(body: &str) -> Option<String> {
-    serde_json::from_str::<Value>(body).ok().and_then(|value| {
-        value
-            .get("error")
-            .or_else(|| value.get("message"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    })
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .and_then(|detail| readable(&detail))
 }
 
-/// A deliberately small plain-text window: no markup, one line, no essays.
-/// Python's `send_error` pages fail every clause, which is the point.
+/// A deliberately small plain-text window: one sentence, no markup. Python's
+/// `send_error` pages fail every clause, and a JSON object the daemon meant
+/// for a machine is not a sentence either.
 fn plain_detail(body: &str) -> Option<String> {
     let trimmed = body.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return None;
+    }
+    readable(trimmed)
+}
+
+fn readable(detail: &str) -> Option<String> {
+    let trimmed = detail.trim();
     let usable = !trimmed.is_empty()
         && trimmed.chars().count() <= 200
         && !trimmed.contains('<')
@@ -70,14 +81,6 @@ fn status_detail(status: u16) -> Option<&'static str> {
         409 => Some("no installation is currently running"),
         503 => Some("the installer is already serving another window; close it and retry"),
         _ => None,
-    }
-}
-
-fn limit(detail: String, max: usize) -> String {
-    if detail.chars().count() > max {
-        detail.chars().take(max).collect::<String>() + "..."
-    } else {
-        detail
     }
 }
 
@@ -151,11 +154,35 @@ mod tests {
     }
 
     #[test]
-    fn the_reason_is_bounded() {
+    fn an_oversized_reason_falls_back_to_the_status() {
         let body = json!({ "error": "x".repeat(4000) }).to_string();
-        let message = stream_refusal_message(400, &body);
-        assert!(message.chars().count() < 400, "{}", message.chars().count());
-        assert!(message.ends_with("..."), "{message}");
+        let message = stream_refusal_message(409, &body);
+        assert!(message.contains("HTTP 409"), "{message}");
+        assert!(
+            message.contains("no installation is currently running"),
+            "{message}"
+        );
+        assert!(message.chars().count() < 200, "{}", message.chars().count());
+    }
+
+    #[test]
+    fn a_structured_body_without_a_reason_is_not_printed_raw() {
+        for body in [r#"{"detail":"internal"}"#, r#"["a","b"]"#] {
+            let message = stream_refusal_message(500, body);
+            assert!(!message.contains('{'), "{body} -> {message}");
+            assert!(!message.contains('['), "{body} -> {message}");
+        }
+    }
+
+    #[test]
+    fn a_json_reason_with_markup_is_not_printed() {
+        let body = json!({ "error": "<b>disk busy</b>" }).to_string();
+        let message = stream_refusal_message(409, &body);
+        assert!(!message.contains('<'), "{message}");
+        assert!(
+            message.contains("no installation is currently running"),
+            "{message}"
+        );
     }
 
     #[test]

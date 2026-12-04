@@ -565,19 +565,24 @@ fn drive_event_stream<R: BufRead, F: FnMut(&Value) -> bool>(
 ) -> Result<(), String> {
     let mut data = String::new();
     let mut line = String::new();
-    let mut reads = 0_usize;
+    // Count only consecutive silent reads: the daemon keepalives an
+    // event-quiet install every 15 s, and a budget that counted traffic would
+    // fail a healthy installation after half an hour of waiting.
+    let mut silent_reads = 0_usize;
     loop {
-        if reads >= 1800 {
+        if silent_reads >= 1800 {
             return Err("The installer event stream stopped delivering updates before reporting a result, so the installation may have stopped without finishing.".to_string());
         }
-        reads += 1;
         match read_stream_line(reader, &mut line)? {
             // A timeout leaves a partial frame in `line`; keep appending.
-            StreamLine::Timeout => continue,
+            StreamLine::Timeout => {
+                silent_reads += 1;
+                continue;
+            }
             StreamLine::Eof => {
                 return Err("The installer event stream ended before reporting a result, so the installation may have stopped without finishing.".to_string())
             }
-            StreamLine::Line => {}
+            StreamLine::Line => silent_reads = 0,
         }
         if let Some(payload) = line.strip_prefix("data: ") {
             data.push_str(payload.trim_end());
@@ -2186,6 +2191,28 @@ mod tests {
         let fake = FakeStream::start(Vec::new());
         let error = open_event_stream(&fake.config()).unwrap_err();
         assert!(error.contains("before answering"), "{error}");
+    }
+
+    #[test]
+    fn stream_contract_keepalives_do_not_exhaust_the_read_budget() {
+        // `:ka` comments are how the daemon keeps an event-quiet install
+        // alive; a healthy wait longer than the old 1800-read budget must not
+        // be reported as a dead stream.
+        let mut response =
+            String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+        for _ in 0..2500 {
+            response.push_str(":ka\n\n");
+        }
+        response.push_str("data: {\"type\":\"done\"}\n\n");
+        let fake = FakeStream::start(response.into_bytes());
+        let mut reader = open_event_stream(&fake.config()).unwrap();
+        let mut terminals = 0_usize;
+        drive_event_stream(&mut reader, |event| {
+            terminals += 1;
+            stream_event_is_terminal(event)
+        })
+        .unwrap();
+        assert_eq!(terminals, 1);
     }
 
     #[test]

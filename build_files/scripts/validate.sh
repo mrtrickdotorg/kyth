@@ -207,9 +207,10 @@ else
 		echo "Installer shell transport tests failed" >&2
 		exit 1
 	}
-	# The legacy Slint client owns its own copy of the same stream contract: a
-	# refused (409/403) or truncated stream must reach the window instead of
-	# leaving it at 0 %. Filtered to these tests for the same reason as above:
+	# The legacy Slint client shares the stream contract in kyth-shared: a
+	# refused (403 stale session, 503 slots full) or truncated stream must reach
+	# the window instead of leaving it at 0 %. Filtered to these tests for the
+	# same reason as above:
 	# the rest of this bin's tests have never run in the gate. The fake daemon
 	# is a unix socket, so no display, daemon or root is needed.
 	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-native stream_contract) || {
