@@ -2171,7 +2171,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_refusal_surfaces_the_daemons_message() {
+    fn stream_contract_refusal_surfaces_the_daemons_message() {
         // 409 is what the daemon answers when no job is running; the old
         // status check returned silently and the window stayed at 0 %.
         let fake = FakeStream::start(stream_response(
@@ -2185,7 +2185,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_refusal_body_shorter_than_its_length_still_reports() {
+    fn stream_contract_refusal_body_shorter_than_its_length_still_reports() {
         let mut response = b"HTTP/1.1 409 Conflict\r\nContent-Length: 100\r\n\r\n".to_vec();
         response.extend_from_slice(b"{\"error\":\"Job was already cancelled.\"}");
         let fake = FakeStream::start(response);
@@ -2194,7 +2194,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_session_is_reported_instead_of_silently_dropped() {
+    fn stream_contract_expired_session_is_reported_instead_of_silently_dropped() {
         // A stale token is refused with 403 and an empty body.
         let fake = FakeStream::start(stream_response("403 Forbidden", "", &[]));
         let error = open_event_stream(&fake.config()).unwrap_err();
@@ -2203,14 +2203,14 @@ mod tests {
     }
 
     #[test]
-    fn stream_closed_before_answering_is_reported() {
+    fn stream_contract_closed_before_answering_is_reported() {
         let fake = FakeStream::start(Vec::new());
         let error = open_event_stream(&fake.config()).unwrap_err();
         assert!(error.contains("before answering"), "{error}");
     }
 
     #[test]
-    fn truncated_stream_is_reported_after_the_events_it_delivered() {
+    fn stream_contract_truncated_stream_is_reported_after_the_events_it_delivered() {
         let fake = FakeStream::start(stream_response(
             "200 OK",
             "",
@@ -2228,7 +2228,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_event_ends_the_stream_without_waiting_for_eof() {
+    fn stream_contract_terminal_event_ends_the_stream_without_waiting_for_eof() {
         let fake = FakeStream::start(stream_response(
             "200 OK",
             "",
@@ -2249,7 +2249,7 @@ mod tests {
     }
 
     #[test]
-    fn only_done_and_error_end_an_install() {
+    fn stream_contract_only_done_and_error_end_an_install() {
         for kind in ["log", "progress", "phase"] {
             assert!(!stream_event_is_terminal(&json!({ "type": kind })));
         }
