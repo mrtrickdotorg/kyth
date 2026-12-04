@@ -10,12 +10,10 @@ source /src/build_files/scripts/lib/plymouth-initrd-checks.sh
 source /src/build_files/scripts/lib/dracut-modules.sh
 
 # Required-path installer tools only (partitioning, filesystems, encryption,
-# TPM, Secure Boot, account/SELinux setup); every entry is executed by the
-# launcher, the daemon, or the execution helper during a real install, and is
-# kept because the minimal fedora-bootc root is not assumed to carry it.
-# Deliberately absent: NetworkManager (both bases ship nmcli) and the optional
-# Konsole terminal (the desktop base supplies it; see the guard below).
-# tests/test_kyth_installer_entrypoints.py enforces both directions.
+# TPM, Secure Boot, account/SELinux setup): each is executed by the launcher,
+# the daemon, or the execution helper. NetworkManager and Konsole come from
+# the base image instead; tests/test_kyth_installer_entrypoints.py gates both
+# directions.
 installer_runtime_packages=(
 	# Launcher root-session orchestration.
 	util-linux openssl
@@ -35,10 +33,10 @@ else
 	dnf install -y "${installer_runtime_packages[@]}"
 	dnf clean all
 fi
-# The live base supplies the Konsole terminal that the shell launches for an
-# interactive Wi-Fi connect; the payload no longer installs one. Fail the
-# build rather than ship a live ISO whose Wi-Fi step cannot connect. The
-# offline image is exempt: its image is embedded, so it needs no network.
+# The base image supplies Konsole, the terminal the shell launches for an
+# interactive Wi-Fi connect (the Dolphin "Open Terminal Here" action already
+# assumes it). Fail the build rather than ship a live ISO whose Wi-Fi step
+# cannot connect. The offline image needs no network: its image is embedded.
 if [[ "${KYTH_OFFLINE_ISO:-0}" != "1" ]] && ! command -v konsole >/dev/null 2>&1; then
 	echo "ERROR: the live base image does not provide konsole, the terminal the installer opens for an interactive Wi-Fi connect. Add konsole to installer_runtime_packages or provide it in the base image." >&2
 	exit 1

@@ -184,16 +184,28 @@ class InstallerEntrypointTests(unittest.TestCase):
         # them, so pin their contents: reclassifying a required tool has to
         # edit these lines and cannot pass silently.
         self.assertEqual({"konsole"}, set(NOT_INSTALLED_PROGRAMS))
+        # Pin the programs, not just the packages they name: a new tool mapped
+        # to an already-exempt package ("parted": "coreutils") would otherwise
+        # slip through and switch the gate off for it.
         self.assertEqual(
             {
                 "bash",
                 "bootc",
-                "coreutils",
+                "busctl",
+                "chmod",
+                "chown",
+                "cp",
                 "kyth-installer-exec",
-                "systemd",
-                "NetworkManager",
+                "localectl",
+                "mkdir",
+                "nmcli",
+                "sh",
+                "sha256sum",
+                "systemctl",
+                "systemd-cryptenroll",
+                "timedatectl",
             },
-            set(BASE_PROVIDED_PROGRAMS.values()),
+            set(BASE_PROVIDED_PROGRAMS),
         )
         mapping = {**PROGRAM_PACKAGES, **BASE_PROVIDED_PROGRAMS, **NOT_INSTALLED_PROGRAMS}
         unmapped = sorted(programs - set(mapping))
