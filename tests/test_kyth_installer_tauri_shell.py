@@ -14,6 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 INSTALLER_WEB = ROOT / "src/kyth-installer-web"
 SHELL_RS = INSTALLER_WEB / "src-tauri/src/main.rs"
 NATIVE_RS = INSTALLER_WEB / "src-tauri/src/native_main.rs"
+SHARED_STREAM_RS = ROOT / "src/kyth-shared-rs/src/installer_stream.rs"
 NATIVE_SLINT = INSTALLER_WEB / "src-tauri/ui/installer.slint"
 LAUNCHER = ROOT / "build_files/kyth-launch-installer"
 SERVER = ROOT / "src/kyth-installer/kyth_installer/server.py"
@@ -104,17 +105,23 @@ class InstallerTauriShellTests(unittest.TestCase):
         rust = NATIVE_RS.read_text()
         stream = rust.split("fn open_event_stream(", 1)[1].split("fn drive_event_stream", 1)[0]
         # Same contract as the Tauri shell: the daemon answers /api/stream with
-        # 200 + SSE, or a JSON refusal (409 no job, 403 stale token). The Slint
-        # client parsed only `data:` lines, so a refusal and a mid-install
-        # truncation both left the window at 0 % with no message.
+        # 200 + SSE, or a refusal — 403 for a stale session and 503 when every
+        # stream slot is held, both as Python send_error HTML pages that the
+        # shared builder must turn into a sentence. The Slint client parsed
+        # only `data:` lines, so a refusal and a mid-install truncation both
+        # left the window at 0 % with no message.
         self.assertIn("let status = status_line", stream)
         self.assertIn("if status != 200 {", stream)
         self.assertIn("stream_refusal_message(", stream)
         self.assertIn("&String::from_utf8_lossy(&body)", stream)
-        self.assertIn('get("error")', rust)
-        self.assertIn("HTTP {status}", rust)
+        self.assertIn("installer_stream::{stream_event_is_terminal, stream_refusal_message}", rust)
+        shared = SHARED_STREAM_RS.read_text()
+        self.assertIn('get("error")', shared)
+        self.assertIn("HTTP {status}", shared)
         self.assertIn("stream_event_is_terminal(event)", rust)
-        self.assertIn('Some("done" | "error")', rust)
+        self.assertIn('Some("done" | "error")', shared)
+        # A refused stream that later completes must not leave its banner up.
+        self.assertIn('window.set_error_text(SharedString::from(""))', rust)
         self.assertIn("ended before reporting a result", rust)
         self.assertIn("stopped delivering updates before reporting a result", rust)
         # The failure reaches the same error surface the daemon's terminal
@@ -137,13 +144,21 @@ class InstallerTauriShellTests(unittest.TestCase):
         self.assertIn("if status != 200 {", stream)
         self.assertIn("return Err(stream_refusal_message(", stream)
         self.assertIn("&String::from_utf8_lossy(&body)", stream)
-        self.assertIn('get("error")', rust)
-        self.assertIn("HTTP {status}", rust)
+        self.assertIn("installer_stream::{stream_event_is_terminal, stream_refusal_message}", rust)
+        # The wording is shared with the Slint shell, so one builder handles
+        # what the daemon actually sends: Python's send_error answers 403
+        # (stale session) and 503 (stream slots full) with an HTML page, which
+        # must never reach the banner.
+        shared = SHARED_STREAM_RS.read_text()
+        self.assertIn('get("error")', shared)
+        self.assertIn("HTTP {status}", shared)
+        self.assertIn("<!DOCTYPE HTML>", shared)
+        self.assertIn("another window", shared)
         # An event stream that ends without a terminal event is a failure, not
         # a clean finish; a deliberate stop (cancel or re-subscribe) is not.
         self.assertIn("stream_event_is_terminal(&event)", stream)
         self.assertIn("ended before reporting a result", stream)
-        self.assertIn('Some("done" | "error")', rust)
+        self.assertIn('Some("done" | "error")', shared)
         # The stream thread forwards the message to the webview, which shows
         # it instead of a generic interruption notice.
         self.assertIn('app.emit("installer-stream-error"', rust)

@@ -34,6 +34,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use kyth_shared::installer_stream::{stream_event_is_terminal, stream_refusal_message};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
@@ -395,52 +396,6 @@ fn read_stream_line<R: BufRead>(
             }
             Err(err) => return Err(format!("could not read installer stream: {err}")),
         }
-    }
-}
-
-/// The two events that end an installation. `api.ts` treats the same pair as
-/// terminal, so the shell must not report a clean end on anything else.
-fn stream_event_is_terminal(event: &serde_json::Value) -> bool {
-    matches!(
-        event.get("type").and_then(serde_json::Value::as_str),
-        Some("done" | "error")
-    )
-}
-
-/// Turn a refused stream response into the message the UI shows. The daemon
-/// answers `/api/stream` with `{"error": ...}` instead of an event stream when
-/// no job is running (409) or the session token is stale (403); parsing only
-/// `data:` lines discarded that answer, leaving the install screen at 0 % with
-/// no explanation.
-fn stream_refusal_message(status: u16, body: &str) -> String {
-    let detail = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .or_else(|| value.get("message"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            let trimmed = body.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        // A stale session token is answered with an empty body, so name the
-        // one cause that status always means.
-        .or_else(|| (status == 403).then(|| "the installer session is no longer valid".to_string()))
-        .map(|detail| {
-            if detail.chars().count() > 300 {
-                detail.chars().take(300).collect::<String>() + "..."
-            } else {
-                detail
-            }
-        });
-    match detail {
-        Some(detail) => {
-            format!("The installer service refused the event stream (HTTP {status}): {detail}")
-        }
-        None => format!("The installer service refused the event stream (HTTP {status})."),
     }
 }
 

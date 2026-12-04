@@ -11,6 +11,7 @@ mod installer_recovery;
 mod installer_storage;
 mod installer_transaction;
 
+use kyth_shared::installer_stream::{stream_event_is_terminal, stream_refusal_message};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -449,50 +450,6 @@ fn read_stream_line<R: BufRead>(reader: &mut R, line: &mut String) -> Result<Str
     }
 }
 
-/// The two events that end an installation, matching `api.ts` and the Tauri
-/// shell.
-fn stream_event_is_terminal(event: &Value) -> bool {
-    matches!(
-        event.get("type").and_then(Value::as_str),
-        Some("done" | "error")
-    )
-}
-
-/// The daemon answers `/api/stream` with a JSON body instead of an event
-/// stream when no job is running (409) or the session token is stale (403).
-/// Returning quietly on that answer left this client at 0 % with no message.
-fn stream_refusal_message(status: u16, body: &str) -> String {
-    let detail = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .or_else(|| value.get("message"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            let trimmed = body.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        // A stale session token is answered with an empty body, so name the
-        // one cause that status always means.
-        .or_else(|| (status == 403).then(|| "the installer session is no longer valid".to_string()))
-        .map(|detail| {
-            if detail.chars().count() > 300 {
-                detail.chars().take(300).collect::<String>() + "..."
-            } else {
-                detail
-            }
-        });
-    match detail {
-        Some(detail) => {
-            format!("The installer service refused the event stream (HTTP {status}): {detail}")
-        }
-        None => format!("The installer service refused the event stream (HTTP {status})."),
-    }
-}
-
 /// Connect and consume the response head. A non-200 answer carries the
 /// daemon's own refusal message instead of being skipped.
 fn open_event_stream(config: &ConnectionArgs) -> Result<BufReader<UnixStream>, String> {
@@ -664,6 +621,7 @@ fn dispatch_install_event(weak: &Weak<InstallerWindow>, event: &Value) {
                     }
                 }
                 "done" => {
+                    window.set_error_text(SharedString::from(""));
                     window.set_progress(100.0);
                     window.set_transaction_text(SharedString::from("Installation complete"));
                     // H7: a TPM2 install's one-time
@@ -1546,6 +1504,8 @@ fn start_install(
                                 window.set_event_log(SharedString::from(if lifecycle == "failed" { "Installation failed; inspect Rescue & diagnostics." } else if terminal { "Installation complete. Remove the installation media before rebooting." } else { "Installer service is applying the reviewed plan…" }));
                                 if lifecycle == "failed" {
                                     window.set_error_text(SharedString::from(message.as_str()));
+                                } else if terminal {
+                                    window.set_error_text(SharedString::from(""));
                                 }
                                 if terminal {
                                     window.set_busy(false);
@@ -2200,6 +2160,25 @@ mod tests {
         let error = open_event_stream(&fake.config()).unwrap_err();
         assert!(error.contains("HTTP 403"), "{error}");
         assert!(error.contains("no longer valid"), "{error}");
+    }
+
+    #[test]
+    fn stream_contract_python_error_page_becomes_a_sentence() {
+        // What the daemon really sends for a stale session: Python's
+        // `send_error(403)` — an HTML page over HTTP/1.0. The banner must
+        // carry a sentence, never markup.
+        let page = "<!DOCTYPE HTML>\n<html lang=\"en\">\n<body>\n<h1>Error response</h1>\n<p>Error code: 403</p>\n<p>Message: Forbidden.</p>\n</body>\n</html>\n";
+        let response = format!(
+            "HTTP/1.0 403 Forbidden\r\nServer: BaseHTTP/0.6 Python/3.12.3\r\nConnection: close\r\nContent-Type: text/html;charset=utf-8\r\nContent-Length: {}\r\n\r\n{page}",
+            page.len()
+        )
+        .into_bytes();
+        let fake = FakeStream::start(response);
+        let error = open_event_stream(&fake.config()).unwrap_err();
+        assert!(error.contains("HTTP 403"), "{error}");
+        assert!(error.contains("no longer valid"), "{error}");
+        assert!(!error.contains('<'), "{error}");
+        assert!(!error.contains("DOCTYPE"), "{error}");
     }
 
     #[test]

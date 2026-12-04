@@ -28,6 +28,7 @@ pub mod diagnostics_scrub;
 pub mod doctor;
 pub mod guardian;
 pub mod health;
+pub mod installer_stream;
 pub mod network_share;
 pub mod privileged;
 pub mod release_identity;
