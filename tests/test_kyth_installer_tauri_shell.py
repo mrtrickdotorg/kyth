@@ -100,6 +100,31 @@ class InstallerTauriShellTests(unittest.TestCase):
         for event_type in ("log", "progress", "phase", "done", "error"):
             self.assertIn(f'"{event_type}"', rust)
 
+    def test_native_event_stream_refusals_and_truncation_reach_the_ui(self):
+        rust = NATIVE_RS.read_text()
+        stream = rust.split("fn open_event_stream(", 1)[1].split("fn drive_event_stream", 1)[0]
+        # Same contract as the Tauri shell: the daemon answers /api/stream with
+        # 200 + SSE, or a JSON refusal (409 no job, 403 stale token). The Slint
+        # client parsed only `data:` lines, so a refusal and a mid-install
+        # truncation both left the window at 0 % with no message.
+        self.assertIn("let status = status_line", stream)
+        self.assertIn("if status != 200 {", stream)
+        self.assertIn("stream_refusal_message(", stream)
+        self.assertIn("&String::from_utf8_lossy(&body)", stream)
+        self.assertIn('get("error")', rust)
+        self.assertIn("HTTP {status}", rust)
+        self.assertIn("stream_event_is_terminal(event)", rust)
+        self.assertIn('Some("done" | "error")', rust)
+        self.assertIn("ended before reporting a result", rust)
+        self.assertIn("stopped delivering updates before reporting a result", rust)
+        # The failure reaches the same error surface the daemon's terminal
+        # `error` event uses, so the window never sits at 0 %.
+        failure = rust.split("fn report_stream_failure(", 1)[1].split("fn ", 1)[0]
+        self.assertIn("set_error_text", failure)
+        self.assertIn("set_event_log", failure)
+        self.assertIn("set_busy(false)", failure)
+        self.assertIn("report_stream_failure(&weak, message)", rust)
+
     def test_event_stream_refusals_and_truncation_reach_the_ui(self):
         rust = SHELL_RS.read_text()
         stream = rust.split("fn start_socket_stream(", 1)[1].split("\nfn ", 1)[0]

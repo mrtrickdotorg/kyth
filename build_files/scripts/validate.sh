@@ -207,6 +207,13 @@ else
 		echo "Installer shell transport tests failed" >&2
 		exit 1
 	}
+	# The legacy Slint client owns its own copy of the same stream contract;
+	# its tests are pure (fake daemon over a unix socket), around 15 in total,
+	# and cover the 409/403 refusal and truncation paths the Tauri shell covers.
+	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-native) || {
+		echo "Installer native shell tests failed" >&2
+		exit 1
+	}
 fi
 
 echo "==> Structured configuration"

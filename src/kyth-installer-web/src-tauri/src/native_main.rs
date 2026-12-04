@@ -13,7 +13,7 @@ mod installer_transaction;
 
 use serde_json::{json, Value};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -424,137 +424,302 @@ fn post_json(config: &ConnectionArgs, path: &str, body: Value) -> Result<(u16, V
     Ok((code, value))
 }
 
-fn stream_install_events(weak: Weak<InstallerWindow>, config: ConnectionArgs) {
-    std::thread::spawn(move || {
-        let Some(socket_path) = config.socket_path.as_deref() else {
-            return;
-        };
-        let mut stream = match UnixStream::connect(socket_path) {
-            Ok(stream) => stream,
-            Err(_) => return,
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        let request = format!(
-            "GET /api/stream HTTP/1.1\r\nHost: kyth-installer.local\r\nX-Kyth-Session-Token: {}\r\nAccept: text/event-stream\r\n\r\n",
-            config.session_token,
-        );
-        if stream.write_all(request.as_bytes()).is_err() {
-            return;
+/// One line of the event stream. The 1 s read timeout is a liveness poll, not
+/// a failure; a partial frame survives it because the caller keeps appending
+/// to the same buffer.
+enum StreamLine {
+    Line,
+    Timeout,
+    Eof,
+}
+
+fn read_stream_line<R: BufRead>(reader: &mut R, line: &mut String) -> Result<StreamLine, String> {
+    match reader.read_line(line) {
+        Ok(0) => Ok(StreamLine::Eof),
+        Ok(_) => Ok(StreamLine::Line),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::TimedOut
+                || error.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Ok(StreamLine::Timeout)
         }
-        let mut reader = BufReader::new(stream);
-        let mut status = String::new();
-        if reader.read_line(&mut status).is_err() || !status.contains(" 200 ") {
-            return;
+        Err(error) => Err(format!(
+            "Could not read the installer event stream: {error}"
+        )),
+    }
+}
+
+/// The two events that end an installation, matching `api.ts` and the Tauri
+/// shell.
+fn stream_event_is_terminal(event: &Value) -> bool {
+    matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("done" | "error")
+    )
+}
+
+/// The daemon answers `/api/stream` with a JSON body instead of an event
+/// stream when no job is running (409) or the session token is stale (403).
+/// Returning quietly on that answer left this client at 0 % with no message.
+fn stream_refusal_message(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let trimmed = body.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        // A stale session token is answered with an empty body, so name the
+        // one cause that status always means.
+        .or_else(|| (status == 403).then(|| "the installer session is no longer valid".to_string()))
+        .map(|detail| {
+            if detail.chars().count() > 300 {
+                detail.chars().take(300).collect::<String>() + "..."
+            } else {
+                detail
+            }
+        });
+    match detail {
+        Some(detail) => {
+            format!("The installer service refused the event stream (HTTP {status}): {detail}")
         }
-        loop {
-            let mut header = String::new();
-            match reader.read_line(&mut header) {
-                Ok(0) => return,
-                Ok(_) if header == "\r\n" || header == "\n" => break,
-                Ok(_) => continue,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::TimedOut
-                        || error.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    continue
+        None => format!("The installer service refused the event stream (HTTP {status})."),
+    }
+}
+
+/// Connect and consume the response head. A non-200 answer carries the
+/// daemon's own refusal message instead of being skipped.
+fn open_event_stream(config: &ConnectionArgs) -> Result<BufReader<UnixStream>, String> {
+    let Some(socket_path) = config.socket_path.as_deref() else {
+        return Err("Waiting for the installer service socket".to_string());
+    };
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|_| "Installer service is not available yet".to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let request = format!(
+        "GET /api/stream HTTP/1.1\r\nHost: kyth-installer.local\r\nX-Kyth-Session-Token: {}\r\nAccept: text/event-stream\r\n\r\n",
+        config.session_token,
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|_| "Could not contact installer service".to_string())?;
+    let mut reader = BufReader::new(stream);
+
+    let mut status_line = String::new();
+    let mut status_waits = 0_usize;
+    loop {
+        match read_stream_line(&mut reader, &mut status_line)? {
+            StreamLine::Line => break,
+            StreamLine::Timeout => {
+                status_waits += 1;
+                if status_waits > 60 {
+                    return Err(
+                        "The installer service did not answer the event-stream request."
+                            .to_string(),
+                    );
                 }
-                Err(_) => return,
+            }
+            StreamLine::Eof => {
+                return Err(
+                    "The installer service closed the event stream before answering.".to_string(),
+                )
             }
         }
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| {
+            format!(
+                "The installer service returned an invalid event-stream status: {}",
+                status_line.trim()
+            )
+        })?;
 
-        let mut data = String::new();
-        for _ in 0..1800 {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => return,
-                Ok(_) => {
-                    if let Some(payload) = line.strip_prefix("data: ") {
-                        data.push_str(payload.trim_end());
-                    } else if (line == "\r\n" || line == "\n") && !data.is_empty() {
-                        let parsed = serde_json::from_str::<Value>(&data);
-                        data.clear();
-                        let Ok(event) = parsed else {
-                            continue;
-                        };
-                        let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
-                        let terminal = matches!(event_type, "done" | "error");
-                        let _ = slint::invoke_from_event_loop({
-                            let weak = weak.clone();
-                            let event = event.clone();
-                            move || {
-                                if let Some(window) = weak.upgrade() {
-                                    match event.get("type").and_then(Value::as_str).unwrap_or("") {
-                                        "log" => {
-                                            if let Some(text) =
-                                                event.get("text").and_then(Value::as_str)
-                                            {
-                                                window.set_event_log(SharedString::from(text));
-                                            }
-                                        }
-                                        "progress" => {
-                                            if let Some(value) =
-                                                event.get("value").and_then(Value::as_f64)
-                                            {
-                                                window.set_progress(value as f32);
-                                            }
-                                        }
-                                        "phase" => {
-                                            if let Some(phase) =
-                                                event.get("phase").and_then(Value::as_str)
-                                            {
-                                                window.set_step_status(SharedString::from(
-                                                    format!("Installer phase: {phase}"),
-                                                ));
-                                                window.set_event_log(SharedString::from(format!("Installer service is applying the {phase} phase…")));
-                                            }
-                                        }
-                                        "done" => {
-                                            window.set_progress(100.0);
-                                            window.set_transaction_text(SharedString::from(
-                                                "Installation complete",
-                                            ));
-                                            // H7: a TPM2 install's one-time
-                                            // recovery key rides only this
-                                            // terminal event; surface it for
-                                            // the Done step's record-and-ack
-                                            // panel (absent for other modes).
-                                            if let Some(key) =
-                                                event.get("recovery_key").and_then(Value::as_str)
-                                            {
-                                                window.set_recovery_key(SharedString::from(key));
-                                            }
-                                            window.set_event_log(SharedString::from("Installation complete. Remove the installation media before rebooting."));
-                                            window.set_busy(false);
-                                            window.set_selected_step(SharedString::from("Done"));
-                                        }
-                                        "error" => {
-                                            let message =
-                                                response_message(&event, "Installation failed");
-                                            window.set_error_text(SharedString::from(
-                                                message.as_str(),
-                                            ));
-                                            window.set_event_log(SharedString::from("Installation failed; inspect Rescue & diagnostics."));
-                                            window.set_busy(false);
-                                            window.set_selected_step(SharedString::from("Rescue"));
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        });
-                        if terminal {
-                            return;
-                        }
+    let mut content_length: Option<usize> = None;
+    let mut header_line = String::new();
+    let mut header_count = 0_usize;
+    let mut header_waits = 0_usize;
+    loop {
+        match read_stream_line(&mut reader, &mut header_line)? {
+            StreamLine::Line => {}
+            StreamLine::Timeout => {
+                header_waits += 1;
+                if header_waits > 60 {
+                    return Err(format!(
+                        "The installer service did not finish sending its HTTP {status} response headers."
+                    ));
+                }
+                continue;
+            }
+            StreamLine::Eof => {
+                return Err(format!(
+                    "The installer service closed the event stream while sending its HTTP {status} response headers."
+                ))
+            }
+        }
+        if header_line.trim().is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > 64 {
+            return Err(format!(
+                "The installer service sent too many response headers for its HTTP {status} response."
+            ));
+        }
+        if let Some(value) = header_line.trim().strip_prefix("Content-Length:") {
+            content_length = value.trim().parse::<usize>().ok();
+        }
+        header_line.clear();
+    }
+
+    if status != 200 {
+        let mut body = Vec::new();
+        if let Some(length) = content_length.filter(|length| *length > 0 && *length <= 64 * 1024) {
+            // Take the announced length but keep whatever arrived: a short
+            // refusal body still carries the daemon's message.
+            reader
+                .by_ref()
+                .take(length as u64)
+                .read_to_end(&mut body)
+                .map_err(|_| "Could not read the installer stream refusal body".to_string())?;
+        }
+        return Err(stream_refusal_message(
+            status,
+            &String::from_utf8_lossy(&body),
+        ));
+    }
+    Ok(reader)
+}
+
+/// Drive the SSE body until a terminal event. An error is returned when the
+/// stream ends or stalls without one, so the caller reports it instead of
+/// leaving the window waiting at 0 %.
+fn drive_event_stream<R: BufRead, F: FnMut(&Value) -> bool>(
+    reader: &mut R,
+    mut on_event: F,
+) -> Result<(), String> {
+    let mut data = String::new();
+    let mut line = String::new();
+    let mut reads = 0_usize;
+    loop {
+        if reads >= 1800 {
+            return Err("The installer event stream stopped delivering updates before reporting a result, so the installation may have stopped without finishing.".to_string());
+        }
+        reads += 1;
+        match read_stream_line(reader, &mut line)? {
+            // A timeout leaves a partial frame in `line`; keep appending.
+            StreamLine::Timeout => continue,
+            StreamLine::Eof => {
+                return Err("The installer event stream ended before reporting a result, so the installation may have stopped without finishing.".to_string())
+            }
+            StreamLine::Line => {}
+        }
+        if let Some(payload) = line.strip_prefix("data: ") {
+            data.push_str(payload.trim_end());
+        } else if (line == "\r\n" || line == "\n") && !data.is_empty() {
+            let parsed = serde_json::from_str::<Value>(&data);
+            data.clear();
+            if let Ok(event) = parsed {
+                if on_event(&event) {
+                    return Ok(());
+                }
+            }
+        }
+        line.clear();
+    }
+}
+
+fn dispatch_install_event(weak: &Weak<InstallerWindow>, event: &Value) {
+    let weak = weak.clone();
+    let event = event.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = weak.upgrade() {
+            match event.get("type").and_then(Value::as_str).unwrap_or("") {
+                "log" => {
+                    if let Some(text) = event.get("text").and_then(Value::as_str) {
+                        window.set_event_log(SharedString::from(text));
                     }
                 }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::TimedOut
-                        || error.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    continue
+                "progress" => {
+                    if let Some(value) = event.get("value").and_then(Value::as_f64) {
+                        window.set_progress(value as f32);
+                    }
                 }
-                Err(_) => return,
+                "phase" => {
+                    if let Some(phase) = event.get("phase").and_then(Value::as_str) {
+                        window.set_step_status(SharedString::from(format!(
+                            "Installer phase: {phase}"
+                        )));
+                        window.set_event_log(SharedString::from(format!(
+                            "Installer service is applying the {phase} phase…"
+                        )));
+                    }
+                }
+                "done" => {
+                    window.set_progress(100.0);
+                    window.set_transaction_text(SharedString::from("Installation complete"));
+                    // H7: a TPM2 install's one-time
+                    // recovery key rides only this
+                    // terminal event; surface it for
+                    // the Done step's record-and-ack
+                    // panel (absent for other modes).
+                    if let Some(key) = event.get("recovery_key").and_then(Value::as_str) {
+                        window.set_recovery_key(SharedString::from(key));
+                    }
+                    window.set_event_log(SharedString::from(
+                        "Installation complete. Remove the installation media before rebooting.",
+                    ));
+                    window.set_busy(false);
+                    window.set_selected_step(SharedString::from("Done"));
+                }
+                "error" => {
+                    let message = response_message(&event, "Installation failed");
+                    window.set_error_text(SharedString::from(message.as_str()));
+                    window.set_event_log(SharedString::from(
+                        "Installation failed; inspect Rescue & diagnostics.",
+                    ));
+                    window.set_busy(false);
+                    window.set_selected_step(SharedString::from("Rescue"));
+                }
+                _ => {}
             }
+        }
+    });
+}
+
+/// A refused or truncated stream is a visible failure: the same error surface
+/// the daemon's terminal error event uses, so the window never sits at 0 %.
+fn report_stream_failure(weak: &Weak<InstallerWindow>, message: String) {
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_error_text(SharedString::from(message.as_str()));
+            window.set_event_log(SharedString::from(
+                "The installer stream stopped; open Rescue & diagnostics before retrying.",
+            ));
+            window.set_busy(false);
+        }
+    });
+}
+
+fn stream_install_events(weak: Weak<InstallerWindow>, config: ConnectionArgs) {
+    std::thread::spawn(move || {
+        let result = open_event_stream(&config).and_then(|mut reader| {
+            drive_event_stream(&mut reader, |event| {
+                dispatch_install_event(&weak, event);
+                stream_event_is_terminal(event)
+            })
+        });
+        if let Err(message) = result {
+            report_stream_failure(&weak, message);
         }
     });
 }
@@ -1927,5 +2092,169 @@ mod tests {
             load_tokens_file(directory.path().join("absent.json").to_str().unwrap()),
             (String::new(), String::new())
         );
+    }
+
+    // --- event-stream contract: the daemon's 409/403 answer and truncation ---
+
+    struct FakeStream {
+        socket_path: String,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeStream {
+        fn start(response: Vec<u8>) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "kyth-native-stream-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut client, _)) = listener.accept() {
+                    // Consume the request head before answering, so the reply
+                    // cannot race the subscription.
+                    let mut request = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match client.read(&mut byte) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => request.push(byte[0]),
+                        }
+                    }
+                    let _ = client.write_all(&response);
+                    let _ = client.flush();
+                }
+            });
+            Self {
+                socket_path: path.to_string_lossy().into_owned(),
+                handle: Some(handle),
+            }
+        }
+
+        fn config(&self) -> ConnectionArgs {
+            ConnectionArgs {
+                socket_path: Some(self.socket_path.clone()),
+                session_token: "test-token".to_string(),
+            }
+        }
+    }
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+
+    /// A complete response: JSON refusal (`events` empty) or an SSE body.
+    fn stream_response(status: &str, body: &str, events: &[&str]) -> Vec<u8> {
+        let mut response = String::new();
+        if events.is_empty() {
+            response.push_str(&format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+        } else {
+            response.push_str(&format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\n\r\n"
+            ));
+            for event in events {
+                response.push_str(&format!("data: {event}\n\n"));
+            }
+        }
+        response.into_bytes()
+    }
+
+    #[test]
+    fn stream_refusal_surfaces_the_daemons_message() {
+        // 409 is what the daemon answers when no job is running; the old
+        // status check returned silently and the window stayed at 0 %.
+        let fake = FakeStream::start(stream_response(
+            "409 Conflict",
+            "{\"error\":\"No installation is running.\"}",
+            &[],
+        ));
+        let error = open_event_stream(&fake.config()).unwrap_err();
+        assert!(error.contains("HTTP 409"), "{error}");
+        assert!(error.contains("No installation is running."), "{error}");
+    }
+
+    #[test]
+    fn stream_refusal_body_shorter_than_its_length_still_reports() {
+        let mut response = b"HTTP/1.1 409 Conflict\r\nContent-Length: 100\r\n\r\n".to_vec();
+        response.extend_from_slice(b"{\"error\":\"Job was already cancelled.\"}");
+        let fake = FakeStream::start(response);
+        let error = open_event_stream(&fake.config()).unwrap_err();
+        assert!(error.contains("Job was already cancelled."), "{error}");
+    }
+
+    #[test]
+    fn expired_session_is_reported_instead_of_silently_dropped() {
+        // A stale token is refused with 403 and an empty body.
+        let fake = FakeStream::start(stream_response("403 Forbidden", "", &[]));
+        let error = open_event_stream(&fake.config()).unwrap_err();
+        assert!(error.contains("HTTP 403"), "{error}");
+        assert!(error.contains("no longer valid"), "{error}");
+    }
+
+    #[test]
+    fn stream_closed_before_answering_is_reported() {
+        let fake = FakeStream::start(Vec::new());
+        let error = open_event_stream(&fake.config()).unwrap_err();
+        assert!(error.contains("before answering"), "{error}");
+    }
+
+    #[test]
+    fn truncated_stream_is_reported_after_the_events_it_delivered() {
+        let fake = FakeStream::start(stream_response(
+            "200 OK",
+            "",
+            &["{\"type\":\"progress\",\"value\":41.5}"],
+        ));
+        let mut reader = open_event_stream(&fake.config()).unwrap();
+        let mut seen = Vec::new();
+        let error = drive_event_stream(&mut reader, |event| {
+            seen.push(event["type"].as_str().unwrap_or("").to_string());
+            stream_event_is_terminal(event)
+        })
+        .unwrap_err();
+        assert_eq!(seen, vec!["progress".to_string()]);
+        assert!(error.contains("ended before reporting a result"), "{error}");
+    }
+
+    #[test]
+    fn terminal_event_ends_the_stream_without_waiting_for_eof() {
+        let fake = FakeStream::start(stream_response(
+            "200 OK",
+            "",
+            &[
+                "{\"type\":\"progress\",\"value\":100.0}",
+                "{\"type\":\"done\",\"recovery_key\":\"abc\"}",
+                "{\"type\":\"log\",\"text\":\"after the end\"}",
+            ],
+        ));
+        let mut reader = open_event_stream(&fake.config()).unwrap();
+        let mut seen = 0_usize;
+        drive_event_stream(&mut reader, |event| {
+            seen += 1;
+            stream_event_is_terminal(event)
+        })
+        .unwrap();
+        assert_eq!(seen, 2, "the reader must stop at `done`");
+    }
+
+    #[test]
+    fn only_done_and_error_end_an_install() {
+        for kind in ["log", "progress", "phase"] {
+            assert!(!stream_event_is_terminal(&json!({ "type": kind })));
+        }
+        assert!(!stream_event_is_terminal(&json!({})));
+        assert!(stream_event_is_terminal(&json!({ "type": "done" })));
+        assert!(stream_event_is_terminal(&json!({ "type": "error" })));
     }
 }
