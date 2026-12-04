@@ -9,17 +9,11 @@ source /src/build_files/scripts/lib/plymouth-initrd-checks.sh
 # shellcheck source=build_files/scripts/lib/dracut-modules.sh disable=SC1091
 source /src/build_files/scripts/lib/dracut-modules.sh
 
-# Tools the installer payload executes by absolute path, minus what both base
-# images already guarantee. The live ISO inherits a desktop base image and the
-# offline ISO builds on a minimal fedora-bootc root; everything below is a
-# required path in the installer (partitioning, filesystems, encryption, TPM,
-# Secure Boot, account/SELinux setup) that neither base is assumed to carry.
-# Installing them here is idempotent when present.
-# Intentionally absent: NetworkManager (both bases ship it) and the optional
-# Konsole/kdialog prompts, which must not grow the ISO. The Wi-Fi passphrase
-# prompt reports an error when no terminal is installed instead of pulling one
-# in. tests/test_kyth_installer_entrypoints.py keeps this list in sync with
-# the programs the Rust installer must reach.
+# Required-path installer tools only (partitioning, filesystems, encryption,
+# TPM, Secure Boot, account/SELinux setup). Installing them is idempotent when
+# the base already carries them. Base-image essentials and the optional UI
+# packages (NetworkManager, the Konsole Wi-Fi terminal) are deliberately
+# absent; tests/test_kyth_installer_entrypoints.py enforces both directions.
 installer_runtime_packages=(
 	# Launcher root-session orchestration.
 	util-linux openssl
@@ -38,6 +32,14 @@ if command -v dnf5 >/dev/null 2>&1; then
 else
 	dnf install -y "${installer_runtime_packages[@]}"
 	dnf clean all
+fi
+# The live base supplies the Konsole terminal that the shell launches for an
+# interactive Wi-Fi connect; the payload no longer installs one. Fail the
+# build rather than ship a live ISO whose Wi-Fi step cannot connect. The
+# offline image is exempt: its image is embedded, so it needs no network.
+if [[ "${KYTH_OFFLINE_ISO:-0}" != "1" ]] && ! command -v konsole >/dev/null 2>&1; then
+	echo "ERROR: the live base image does not provide konsole, the terminal the installer opens for an interactive Wi-Fi connect." >&2
+	exit 1
 fi
 # Reproducibility anchor: these payload tools float on upstream (no EVR
 # pins — old Fedora builds are dropped, so pins would rot). Record exactly

@@ -68,10 +68,12 @@ BASE_PROVIDED_PROGRAMS = {
     "timedatectl": "systemd",
 }
 
-# Optional UI: the Wi-Fi passphrase prompt opens Konsole when the live session
-# has one and reports a clear failure when it does not, so the payload does not
-# install a terminal emulator for it.
-OPTIONAL_PROGRAMS = {
+# Classified but deliberately not installed. Konsole is the terminal the shell
+# launches for an interactive Wi-Fi connect: the live base ships it (the ISO
+# build asserts that rather than trusting it), and the offline image needs no
+# network because its image is embedded. NetworkManager is listed above as
+# base-provided for nmcli.
+NOT_INSTALLED_PROGRAMS = {
     "konsole": "konsole",
 }
 
@@ -178,7 +180,7 @@ class InstallerEntrypointTests(unittest.TestCase):
             )
 
         self.assertGreater(len(programs), 20, "installer programs were not discovered")
-        mapping = {**PROGRAM_PACKAGES, **BASE_PROVIDED_PROGRAMS, **OPTIONAL_PROGRAMS}
+        mapping = {**PROGRAM_PACKAGES, **BASE_PROVIDED_PROGRAMS, **NOT_INSTALLED_PROGRAMS}
         unmapped = sorted(programs - set(mapping))
         self.assertEqual(
             [],
@@ -208,9 +210,8 @@ class InstallerEntrypointTests(unittest.TestCase):
             missing,
             "the live payload must install the tools the installer executes",
         )
-        # Base-provided and optional-UI packages stay out of the ISO: the
-        # installer must not carry a second NetworkManager or a terminal
-        # emulator for a dialog.
+        # Base-provided and optional packages stay out of the ISO: no second
+        # NetworkManager, and no terminal for the optional Wi-Fi step.
         for package in ("NetworkManager", "konsole", "kde-cli-tools"):
             self.assertNotIn(
                 package,
