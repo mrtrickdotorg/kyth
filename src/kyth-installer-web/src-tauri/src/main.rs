@@ -516,10 +516,16 @@ fn start_socket_stream(
     if status != 200 {
         let mut body = Vec::new();
         if let Some(length) = content_length.filter(|length| *length > 0 && *length <= 64 * 1024) {
-            body.resize(length, 0);
-            reader.read_exact(&mut body).map_err(|err| {
-                format!("could not read the installer stream refusal body: {err}")
-            })?;
+            // Take the announced length but keep whatever arrived: a short
+            // refusal body still carries the daemon's message, and read_exact
+            // would replace it with a "failed to fill whole buffer" I/O error.
+            reader
+                .by_ref()
+                .take(length as u64)
+                .read_to_end(&mut body)
+                .map_err(|err| {
+                    format!("could not read the installer stream refusal body: {err}")
+                })?;
         }
         return Err(stream_refusal_message(
             status,
