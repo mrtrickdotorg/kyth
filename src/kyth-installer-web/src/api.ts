@@ -195,7 +195,7 @@ export const installerApi = {
   rollbackPartitions: (disk: string) => post("/api/disk/rollback", { disk }),
 };
 
-export function subscribeToInstallEvents(onEvent: (event: InstallerEvent) => void, onDisconnect: () => void): () => void {
+export function subscribeToInstallEvents(onEvent: (event: InstallerEvent) => void, onDisconnect: (detail?: string) => void): () => void {
   let source: EventSource | undefined;
   let closed = false;
   let unlistenEvent: (() => void) | undefined;
@@ -215,7 +215,10 @@ export function subscribeToInstallEvents(onEvent: (event: InstallerEvent) => voi
     if (connection?.transport === "unix") {
       void Promise.all([
         listen<InstallerEvent>("installer-event", (event) => deliver(event.payload)),
-        listen<string>("installer-stream-error", () => onDisconnect()),
+        // The shell reports why the stream could not run (a 409/403 refusal,
+        // a truncated stream); dropping that payload left the install screen
+        // at 0 % with no explanation.
+        listen<string>("installer-stream-error", (event) => onDisconnect(event.payload)),
       ]).then(([removeEvent, removeError]) => {
         if (closed) {
           removeEvent();

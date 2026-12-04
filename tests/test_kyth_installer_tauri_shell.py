@@ -100,6 +100,37 @@ class InstallerTauriShellTests(unittest.TestCase):
         for event_type in ("log", "progress", "phase", "done", "error"):
             self.assertIn(f'"{event_type}"', rust)
 
+    def test_event_stream_refusals_and_truncation_reach_the_ui(self):
+        rust = SHELL_RS.read_text()
+        stream = rust.split("fn start_socket_stream(", 1)[1].split("\nfn ", 1)[0]
+        # The daemon answers /api/stream with 200 + SSE, or a JSON refusal
+        # (409 no job, 403 stale token) instead of a stream. Parsing only
+        # `data:` lines discarded that answer and left the install screen at
+        # 0 % with no message, so the status must be read before any event.
+        self.assertIn("let status = status_line", stream)
+        self.assertLess(stream.index("let status = status_line"), stream.index('strip_prefix("data: ")'))
+        self.assertIn("if status != 200 {", stream)
+        self.assertIn("return Err(stream_refusal_message(", stream)
+        self.assertIn("&String::from_utf8_lossy(&body)", stream)
+        self.assertIn('get("error")', rust)
+        self.assertIn("HTTP {status}", rust)
+        # An event stream that ends without a terminal event is a failure, not
+        # a clean finish; a deliberate stop (cancel or re-subscribe) is not.
+        self.assertIn("stream_event_is_terminal(&event)", stream)
+        self.assertIn("if stop.load(Ordering::Relaxed) || terminal {", stream)
+        self.assertIn("ended before reporting a result", stream)
+        self.assertIn('Some("done" | "error")', rust)
+        # The stream thread forwards the message to the webview, which shows
+        # it instead of a generic interruption notice.
+        self.assertIn('app.emit("installer-stream-error"', rust)
+        api = (INSTALLER_WEB / "src/api.ts").read_text()
+        self.assertIn(
+            'listen<string>("installer-stream-error", (event) => onDisconnect(event.payload))',
+            api,
+        )
+        app = (INSTALLER_WEB / "src/InstallerApp.tsx").read_text()
+        self.assertIn("setError(detail ?", app)
+
     def test_native_shell_decodes_transaction_reports_with_the_shared_rust_model(self):
         rust = NATIVE_RS.read_text()
         self.assertIn("mod installer_transaction;", rust)

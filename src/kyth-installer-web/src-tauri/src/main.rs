@@ -372,6 +372,75 @@ fn installer_request(
     }
 }
 
+/// Read one line from the event stream, treating the 1 s read timeout as a
+/// liveness poll: `Ok(false)` means the stream ended or the shell asked to
+/// stop, and only real I/O failures return `Err`. Partial frames stay in
+/// `line` across timeouts instead of being dropped.
+fn read_stream_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    stop: &AtomicBool,
+) -> Result<bool, String> {
+    loop {
+        match reader.read_line(line) {
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+            }
+            Err(err) => return Err(format!("could not read installer stream: {err}")),
+        }
+    }
+}
+
+/// The two events that end an installation. `api.ts` treats the same pair as
+/// terminal, so the shell must not report a clean end on anything else.
+fn stream_event_is_terminal(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("type").and_then(serde_json::Value::as_str),
+        Some("done" | "error")
+    )
+}
+
+/// Turn a refused stream response into the message the UI shows. The daemon
+/// answers `/api/stream` with `{"error": ...}` instead of an event stream when
+/// no job is running (409) or the session token is stale (403); parsing only
+/// `data:` lines discarded that answer, leaving the install screen at 0 % with
+/// no explanation.
+fn stream_refusal_message(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let trimmed = body.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .map(|detail| {
+            if detail.chars().count() > 300 {
+                detail.chars().take(300).collect::<String>() + "..."
+            } else {
+                detail
+            }
+        });
+    match detail {
+        Some(detail) => {
+            format!("The installer service refused the event stream (HTTP {status}): {detail}")
+        }
+        None => format!("The installer service refused the event stream (HTTP {status})."),
+    }
+}
+
 fn start_socket_stream(
     app: tauri::AppHandle,
     value: InstallerConnection,
@@ -389,34 +458,97 @@ fn start_socket_stream(
         .write_all(request.as_bytes())
         .map_err(|err| format!("could not contact installer stream: {err}"))?;
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+
+    // The response opens with an HTTP status line, then headers. The daemon
+    // refuses the stream with a JSON body instead of SSE when nothing is
+    // running (409) or the session token is stale (403); reading events
+    // without looking at the status discarded that answer entirely.
+    let mut status_line = String::new();
+    if !read_stream_line(&mut reader, &mut status_line, &stop)? {
+        return if stop.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            Err("The installer service closed the event stream before answering. Check that kyth-installerd is running.".to_string())
+        };
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| {
+            format!(
+                "The installer service returned an invalid event-stream status: {}",
+                status_line.trim()
+            )
+        })?;
+
+    let mut content_length: Option<usize> = None;
+    let mut header_line = String::new();
+    let mut header_count = 0_usize;
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                continue;
-            }
-            Err(err) => return Err(format!("could not read installer stream: {err}")),
+        header_count += 1;
+        if header_count > 64 {
+            return Err(format!(
+                "The installer service sent too many response headers for its HTTP {status} response."
+            ));
         }
+        if !read_stream_line(&mut reader, &mut header_line, &stop)? {
+            return if stop.load(Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "The installer service closed the event stream while sending its HTTP {status} response headers."
+                ))
+            };
+        }
+        if header_line.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = header_line.trim().strip_prefix("Content-Length:") {
+            content_length = value.trim().parse::<usize>().ok();
+        }
+        header_line.clear();
+    }
+
+    if status != 200 {
+        let mut body = Vec::new();
+        if let Some(length) = content_length.filter(|length| *length > 0 && *length <= 64 * 1024) {
+            body.resize(length, 0);
+            reader.read_exact(&mut body).map_err(|err| {
+                format!("could not read the installer stream refusal body: {err}")
+            })?;
+        }
+        return Err(stream_refusal_message(
+            status,
+            &String::from_utf8_lossy(&body),
+        ));
+    }
+
+    // A 200 response is the event stream. The daemon closes it immediately
+    // after forwarding a terminal event, so any other close means the install
+    // stopped reporting and the UI must not be left waiting at 0 %.
+    let mut event_line = String::new();
+    let mut terminal = false;
+    loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if let Some(payload) = line.strip_prefix("data: ") {
+        if !read_stream_line(&mut reader, &mut event_line, &stop)? {
+            break;
+        }
+        if let Some(payload) = event_line.strip_prefix("data: ") {
             let event: serde_json::Value = serde_json::from_str(payload.trim())
                 .map_err(|err| format!("invalid installer event: {err}"))?;
+            terminal |= stream_event_is_terminal(&event);
             app.emit("installer-event", event)
                 .map_err(|err| format!("could not deliver installer event: {err}"))?;
         }
+        event_line.clear();
     }
-    Ok(())
+    if stop.load(Ordering::Relaxed) || terminal {
+        return Ok(());
+    }
+    Err("The installer event stream ended before reporting a result, so the installation may have stopped without finishing. Check the installer log or the transaction report before retrying.".to_string())
 }
 
 #[tauri::command]
@@ -541,6 +673,39 @@ mod transport_tests {
         assert!(!allowlisted_path("POST", "/api/exec"));
         assert!(!allowlisted_path("GET", "http://127.0.0.1:7777/api/disks"));
         assert!(!allowlisted_path("GET", "/api/disks\nX-Bad: yes"));
+    }
+
+    #[test]
+    fn stream_refusals_surface_the_daemon_message() {
+        let message = stream_refusal_message(409, r#"{"error":"No installation is running."}"#);
+        assert!(message.contains("HTTP 409"), "{message}");
+        assert!(message.contains("No installation is running."), "{message}");
+        let message = stream_refusal_message(403, "Forbidden");
+        assert!(message.contains("HTTP 403"), "{message}");
+        assert!(message.contains("Forbidden"), "{message}");
+        let message = stream_refusal_message(500, "");
+        assert!(message.contains("HTTP 500"), "{message}");
+        assert!(!message.contains(": "), "{message}");
+    }
+
+    #[test]
+    fn only_done_and_error_end_the_event_stream() {
+        assert!(stream_event_is_terminal(
+            &serde_json::json!({"type": "done"})
+        ));
+        assert!(stream_event_is_terminal(
+            &serde_json::json!({"type": "error", "message": "x"})
+        ));
+        assert!(!stream_event_is_terminal(
+            &serde_json::json!({"type": "progress"})
+        ));
+        assert!(!stream_event_is_terminal(
+            &serde_json::json!({"type": "log"})
+        ));
+        assert!(!stream_event_is_terminal(
+            &serde_json::json!({"kind": "done"})
+        ));
+        assert!(!stream_event_is_terminal(&serde_json::json!(null)));
     }
 
     #[test]
