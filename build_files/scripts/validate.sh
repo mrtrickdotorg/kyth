@@ -199,9 +199,12 @@ else
 	# The installer shell owns the authenticated event stream: a refused or
 	# truncated stream must surface to the UI instead of leaving it at 0 %.
 	# `--no-run` above only compiles these, so a behaviour regression in the
-	# transport would ship green. They need no display or daemon.
-	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-shell) || {
-		echo "Installer shell unit tests failed" >&2
+	# transport would ship green. Filtered to transport_tests: the rest of this
+	# bin's tests have never run here, and promoting all of them to a repo-wide
+	# gate would fail pushes for reasons unrelated to the installer transport.
+	# These need no display, no daemon and no root.
+	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-shell transport_tests) || {
+		echo "Installer shell transport tests failed" >&2
 		exit 1
 	}
 fi

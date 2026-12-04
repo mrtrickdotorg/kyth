@@ -426,17 +426,15 @@ fn stream_refusal_message(status: u16, body: &str) -> String {
             let trimmed = body.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         })
+        // A stale session token is answered with an empty body, so name the
+        // one cause that status always means.
+        .or_else(|| (status == 403).then(|| "the installer session is no longer valid".to_string()))
         .map(|detail| {
             if detail.chars().count() > 300 {
                 detail.chars().take(300).collect::<String>() + "..."
             } else {
                 detail
             }
-        })
-        // A stale session token is answered with an empty body, so name the
-        // one cause that status always means.
-        .or_else(|| {
-            (status == 403).then(|| "the installer session is no longer valid".to_string())
         });
     match detail {
         Some(detail) => {
