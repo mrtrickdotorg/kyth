@@ -2059,7 +2059,7 @@ mod tests {
         );
     }
 
-    // --- event-stream contract: the daemon's 409/403 answer and truncation ---
+    // --- event-stream contract: the daemon's refusal answer and truncation ---
 
     struct FakeStream {
         socket_path: String,
@@ -2137,8 +2137,9 @@ mod tests {
 
     #[test]
     fn stream_contract_refusal_surfaces_the_daemons_message() {
-        // 409 is what the daemon answers when no job is running; the old
-        // status check returned silently and the window stayed at 0 %.
+        // The daemon's own refusals are 403/503 HTML pages; a JSON 409 is
+        // kept as the shape a job-less daemon could answer. The old status
+        // check returned silently and the window stayed at 0 %.
         let fake = FakeStream::start(stream_response(
             "409 Conflict",
             "{\"error\":\"No installation is running.\"}",

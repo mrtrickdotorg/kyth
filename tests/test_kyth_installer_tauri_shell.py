@@ -135,10 +135,12 @@ class InstallerTauriShellTests(unittest.TestCase):
     def test_event_stream_refusals_and_truncation_reach_the_ui(self):
         rust = SHELL_RS.read_text()
         stream = rust.split("fn start_socket_stream(", 1)[1].split("\nfn ", 1)[0]
-        # The daemon answers /api/stream with 200 + SSE, or a JSON refusal
-        # (409 no job, 403 stale token) instead of a stream. Parsing only
-        # `data:` lines discarded that answer and left the install screen at
-        # 0 % with no message, so the status must be read before any event.
+        # The daemon answers /api/stream with 200 + SSE, or a refusal — 403
+        # for a stale session, 503 when the stream slots are full, as Python
+        # send_error pages; a JSON 409 is handled as a defensive shape.
+        # Parsing only `data:` lines discarded that answer and left the
+        # install screen at 0 % with no message, so the status must be read
+        # before any event.
         self.assertIn("let status = status_line", stream)
         self.assertLess(stream.index("let status = status_line"), stream.index('strip_prefix("data: ")'))
         self.assertIn("if status != 200 {", stream)

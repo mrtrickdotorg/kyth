@@ -418,9 +418,10 @@ fn start_socket_stream(
     let mut reader = BufReader::new(stream);
 
     // The response opens with an HTTP status line, then headers. The daemon
-    // refuses the stream with a JSON body instead of SSE when nothing is
-    // running (409) or the session token is stale (403); reading events
-    // without looking at the status discarded that answer entirely.
+    // refuses the subscription instead of streaming when the session token is
+    // stale (403) or every stream slot is held (503), answering with Python's
+    // send_error HTML page; a JSON `{"error": ...}` refusal is handled too.
+    // Reading events without looking at the status discarded that answer.
     let mut status_line = String::new();
     if !read_stream_line(&mut reader, &mut status_line, &stop)? {
         return if stop.load(Ordering::Relaxed) {
