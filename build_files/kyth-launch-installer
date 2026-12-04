@@ -12,20 +12,32 @@ if [ "$#" -ne 0 ]; then
 	exit 64
 fi
 
-if [ "$(id -u)" -ne 0 ]; then
-	if /usr/bin/sudo -n -- /usr/bin/kyth-launch-installer; then
-		exit 0
-	fi
-	msg="KythOS installer could not obtain its native root session."
-	command -v kdialog >/dev/null 2>&1 && kdialog --error "${msg}" || true
-	command -v zenity >/dev/null 2>&1 && zenity --error --text "${msg}" || true
-	exit 1
-fi
-
 LAUNCH_DIR="/run/kyth-installer"
 SOCKET_PATH="${LAUNCH_DIR}/api.sock"
 TOKEN_FILE="${LAUNCH_DIR}/session-token"
 LAUNCH_LOG="${LAUNCH_DIR}/launcher.log"
+
+# A launch that dies quietly looks identical to a desktop shortcut that does
+# nothing: the user clicks Install, no window opens, and nothing explains why.
+# Every post-escalation failure therefore logs a line and shows a dialog naming
+# the log, instead of exiting silently.
+fail() {
+	local message="$1"
+	printf 'ERROR: %s\n' "${message}" >>"${LAUNCH_LOG}" 2>/dev/null || true
+	if command -v kdialog >/dev/null 2>&1; then
+		kdialog --error "${message}" >/dev/null 2>&1 || true
+	elif command -v zenity >/dev/null 2>&1; then
+		zenity --error --text "${message}" >/dev/null 2>&1 || true
+	fi
+	exit 1
+}
+
+if [ "$(id -u)" -ne 0 ]; then
+	if /usr/bin/sudo -n -- /usr/bin/kyth-launch-installer; then
+		exit 0
+	fi
+	fail "KythOS installer could not obtain its native root session. Launch it again from the desktop shortcut; if this repeats, see ${LAUNCH_LOG}."
+fi
 
 session_user="${SUDO_USER:-}"
 if [ -z "${session_user}" ] || [ "${session_user}" = root ]; then
@@ -34,7 +46,7 @@ if [ -z "${session_user}" ] || [ "${session_user}" = root ]; then
 	fi
 fi
 if [ -z "${session_user}" ] || [ "${session_user}" = root ] || ! /usr/bin/id -u "${session_user}" >/dev/null 2>&1; then
-	exit 1
+	fail "KythOS installer could not identify the live desktop session user. Log in to the live desktop and launch the installer from there."
 fi
 
 session_uid="$(/usr/bin/id -u "${session_user}")"
@@ -44,7 +56,7 @@ CLIENT_TOKEN_DIR="${LAUNCH_DIR}/client-${session_uid}"
 CLIENT_TOKEN_FILE="${CLIENT_TOKEN_DIR}/tokens.json"
 CLIENT_TOKEN_TMP="${CLIENT_TOKEN_FILE}.$$"
 if [ -z "${session_home}" ] || [ "${session_uid}" -eq 0 ]; then
-	exit 1
+	fail "KythOS installer resolved an unusable live session account (uid ${session_uid:-?}). See ${LAUNCH_LOG}."
 fi
 
 # The image/source values are root-owned build artifacts. The native daemon
@@ -102,9 +114,27 @@ trap cleanup EXIT HUP INT TERM
 # Always reload the daemon after writing this launch's token. `systemctl start`
 # is a no-op for an already-active daemon, which would keep an old token and
 # answer the new shell's first request with 403 Forbidden.
-/usr/bin/systemctl restart kyth-installerd.service >> "${LAUNCH_LOG}" 2>&1
-/usr/bin/systemctl is-active --quiet kyth-installerd.service
+if ! /usr/bin/systemctl restart kyth-installerd.service >> "${LAUNCH_LOG}" 2>&1; then
+	fail "The KythOS installer service could not be restarted. Reboot the live media and try again; details are in ${LAUNCH_LOG}."
+fi
+if ! /usr/bin/systemctl is-active --quiet kyth-installerd.service; then
+	fail "The KythOS installer service is not running, so the installer window cannot connect. Details: journalctl -u kyth-installerd and ${LAUNCH_LOG}."
+fi
+# is-active is true for a simple service as soon as it is executed, so a
+# daemon that dies on startup (missing token, unusable socket directory) would
+# pass it and leave the shell unable to connect. Wait for the control socket
+# itself before handing the session to the UI.
+for _ in $(/usr/bin/seq 1 50); do
+	if [ -S "${SOCKET_PATH}" ]; then
+		break
+	fi
+	/usr/bin/sleep 0.1
+done
+if [ ! -S "${SOCKET_PATH}" ]; then
+	fail "The KythOS installer service did not create its control socket at ${SOCKET_PATH}. Details: journalctl -u kyth-installerd and ${LAUNCH_LOG}."
+fi
 
+set +e
 /usr/sbin/runuser -u "${session_user}" -- /usr/bin/env \
 	HOME="${session_home}" \
 	USER="${session_user}" \
@@ -124,3 +154,13 @@ trap cleanup EXIT HUP INT TERM
 	KYTH_SOURCE_DIGEST="${KYTH_SOURCE_DIGEST}" \
 	KYTH_INSTALLER_SOCKET="${SOCKET_PATH}" \
 	/usr/bin/kyth-installer-shell --socket-path "${SOCKET_PATH}" --tokens-file "${CLIENT_TOKEN_FILE}" >> "${LAUNCH_LOG}" 2>&1
+shell_status=$?
+set -e
+if [ "${shell_status}" -ge 128 ]; then
+	# Killed by a signal (session logout, display shutdown): the installer did
+	# not fail, so log it and skip the dialog instead of alarming the user.
+	printf 'launcher: installer shell terminated by signal %s\n' \
+		"$((shell_status - 128))" >> "${LAUNCH_LOG}" 2>/dev/null || true
+elif [ "${shell_status}" -ne 0 ]; then
+	fail "The KythOS installer window exited unexpectedly (status ${shell_status}). Details: ${LAUNCH_LOG}."
+fi

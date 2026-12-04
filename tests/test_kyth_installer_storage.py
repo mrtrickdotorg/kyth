@@ -1870,7 +1870,12 @@ class InstallerDiskServiceTests(unittest.TestCase):
 
     def test_live_image_installs_partition_backup_tool(self):
         build_script = (ROOT / "installer/build.sh").read_text()
-        self.assertRegex(build_script, r"dnf5? install -y[^\n]*\bgdisk\b")
+        # The payload installs its tools from one declared package array, so
+        # the archived-image backup tool must be declared there and the array
+        # must be what the dnf transaction installs.
+        declared = build_script.split("installer_runtime_packages=(", 1)[1].split("\n)", 1)[0]
+        self.assertIn("gdisk", declared.split())
+        self.assertRegex(build_script, r"dnf5? install -y \"\$\{installer_runtime_packages\[@\]\}\"")
 
     def test_disk_service_dry_run_collects_journal(self):
         from kyth_installer.services.disk_service import DiskService

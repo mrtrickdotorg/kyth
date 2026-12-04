@@ -1,4 +1,6 @@
 import ast
+import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -6,8 +8,72 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER_ROOT = ROOT / "build_files" / "kyth-installer"
+INSTALLER_RS = ROOT / "src" / "kyth-installer-web" / "src-tauri" / "src"
+INSTALLER_BUILD = ROOT / "installer" / "build.sh"
 sys.path.insert(0, str(ROOT / "build_files" / "kyth_shared"))
 sys.path.insert(0, str(INSTALLER_ROOT))
+
+# Every program the native installer executes by absolute path, mapped to the
+# Fedora package that provides it. A new tool in the Rust sources fails the
+# gate below until it is mapped (so its absence from the live payload cannot
+# go unnoticed) and installer/build.sh installs the package.
+PROGRAM_PACKAGES = {
+    "blkid": "util-linux",
+    "blockdev": "util-linux",
+    "findmnt": "util-linux",
+    "lsblk": "util-linux",
+    "mount": "util-linux",
+    "sfdisk": "util-linux",
+    "mkswap": "util-linux",
+    "umount": "util-linux",
+    "btrfs": "btrfs-progs",
+    "mkfs.btrfs": "btrfs-progs",
+    "cryptsetup": "cryptsetup",
+    "mkfs.fat": "dosfstools",
+    "e2fsck": "e2fsprogs",
+    "mkfs.ext4": "e2fsprogs",
+    "resize2fs": "e2fsprogs",
+    "efibootmgr": "efibootmgr",
+    "sgdisk": "gdisk",
+    "konsole": "konsole",
+    "mokutil": "mokutil",
+    "nmcli": "NetworkManager",
+    "ntfsfix": "ntfs-3g",
+    "ntfsresize": "ntfs-3g",
+    "openssl": "openssl",
+    "parted": "parted",
+    "restorecon": "policycoreutils",
+    "useradd": "shadow-utils",
+    "tpm2_pcrread": "tpm2-tools",
+    "mkfs.xfs": "xfsprogs",
+}
+
+# Base-image essentials and payload-local binaries: no image layer needs to
+# install these, because every Fedora base (including fedora-bootc) carries
+# them or installer/build.sh builds/installs them itself.
+BASE_PROVIDED_PACKAGES = {
+    "bash",
+    "bootc",
+    "coreutils",
+    "kyth-installer-exec",
+    "systemd",
+}
+BASE_PROVIDED_PROGRAMS = {
+    "bash": "bash",
+    "bootc": "bootc",
+    "busctl": "systemd",
+    "chmod": "coreutils",
+    "chown": "coreutils",
+    "cp": "coreutils",
+    "kyth-installer-exec": "kyth-installer-exec",
+    "localectl": "systemd",
+    "mkdir": "coreutils",
+    "sh": "bash",
+    "sha256sum": "coreutils",
+    "systemctl": "systemd",
+    "systemd-cryptenroll": "systemd",
+    "timedatectl": "systemd",
+}
 
 
 class InstallerEntrypointTests(unittest.TestCase):
@@ -100,6 +166,73 @@ class InstallerEntrypointTests(unittest.TestCase):
             any(line.startswith("DeviceAllow=/dev/") and "*" in line for line in device_allow),
             "systemd DeviceAllow path entries do not support wildcards",
         )
+
+    def test_live_payload_ships_every_program_the_installer_invokes(self):
+        programs = set()
+        for source in sorted(INSTALLER_RS.glob("*.rs")):
+            # Test modules spawn fixtures (python3, sleep); only shipped code
+            # reaches the live image.
+            production = source.read_text().split("#[cfg(test)]", 1)[0]
+            programs.update(
+                re.findall(r'"/(?:usr/)?s?bin/([A-Za-z0-9._+_-]+)"', production)
+            )
+
+        self.assertGreater(len(programs), 20, "installer programs were not discovered")
+        mapping = {**PROGRAM_PACKAGES, **BASE_PROVIDED_PROGRAMS}
+        unmapped = sorted(programs - set(mapping))
+        self.assertEqual(
+            [],
+            unmapped,
+            "map each new installer program to its providing package and install it "
+            "from installer/build.sh",
+        )
+
+        build = INSTALLER_BUILD.read_text()
+        self.assertIn("installer_runtime_packages=(", build)
+        body = []
+        for line in build.split("installer_runtime_packages=(", 1)[1].splitlines():
+            if line.strip() == ")":
+                break
+            body.append(line.split("#", 1)[0])
+        packages = set(" ".join(body).split())
+        required = {mapping[program] for program in programs} - BASE_PROVIDED_PACKAGES
+        missing = sorted(package for package in required if package not in packages)
+        self.assertEqual(
+            [],
+            missing,
+            "the live payload must install the tools the installer executes",
+        )
+        # The payload installs them before it installs the launcher, because
+        # the launcher needs them before any UI exists.
+        self.assertLess(
+            build.index("installer_runtime_packages=("),
+            build.index("kyth-launch-installer"),
+        )
+
+    def test_launcher_reports_failures_instead_of_exiting_silently(self):
+        path = ROOT / "build_files" / "kyth-launch-installer"
+        launcher = path.read_text()
+        subprocess.run(["bash", "-n", str(path)], check=True)
+
+        # A silent exit reads as "the shortcut does nothing": every failure
+        # after the root re-exec must log and raise a dialog naming the log.
+        self.assertIn("fail() {", launcher)
+        self.assertIn('printf \'ERROR: %s\\n\' "${message}" >>"${LAUNCH_LOG}"', launcher)
+        self.assertIn("kdialog --error", launcher)
+        for message in (
+            "could not obtain its native root session",
+            "could not identify the live desktop session user",
+            "unusable live session account",
+            "service could not be restarted",
+            "service is not running",
+            "did not create its control socket",
+            "window exited unexpectedly",
+        ):
+            self.assertIn(message, launcher)
+        # is-active is true for a crashed simple service, so readiness is the
+        # control socket itself, waited for with a bound.
+        self.assertIn('if [ -S "${SOCKET_PATH}" ]; then', launcher)
+        self.assertIn('for _ in $(/usr/bin/seq 1 50); do', launcher)
 
     def test_launcher_preserves_only_fixed_installer_transport_settings(self):
         launcher = (ROOT / "build_files" / "kyth-launch-installer").read_text()

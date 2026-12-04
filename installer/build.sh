@@ -9,18 +9,43 @@ source /src/build_files/scripts/lib/plymouth-initrd-checks.sh
 # shellcheck source=build_files/scripts/lib/dracut-modules.sh disable=SC1091
 source /src/build_files/scripts/lib/dracut-modules.sh
 
-# Tools required by the live installer's NTFS shrink-and-install path.
+# Tools the installer payload executes by absolute path. The live ISO
+# inherits a desktop base image, but the offline ISO builds on a minimal
+# fedora-bootc root — so neither may depend on the base happening to carry
+# them. The launcher itself needs util-linux (flock/runuser/install) and
+# openssl before any UI exists; the daemon and kyth-installer-exec then need
+# the partitioning, filesystem, encryption, TPM, Secure Boot, account, and
+# Wi-Fi helpers below. Installing them here is idempotent when present.
+# tests/test_kyth_installer_entrypoints.py keeps this list in sync with the
+# programs the Rust installer actually invokes.
+installer_runtime_packages=(
+	# Launcher root-session orchestration.
+	util-linux openssl
+	# Partitioning, filesystems, and the NTFS shrink-and-install path.
+	parted gdisk btrfs-progs e2fsprogs xfsprogs dosfstools ntfs-3g
+	# LUKS (passphrase) and TPM2-bound encryption.
+	cryptsetup tpm2-tools
+	# Secure Boot staging and the post-install MOK enrollment.
+	mokutil efibootmgr
+	# Target user/account and SELinux labelling of the installed tree.
+	shadow-utils policycoreutils
+	# Live-session helpers: kdialog/zenity failure dialogs and the Konsole
+	# Wi-Fi passphrase prompt the unprivileged shell opens.
+	kde-cli-tools konsole NetworkManager
+)
 if command -v dnf5 >/dev/null 2>&1; then
-	dnf5 install -y ntfs-3g parted btrfs-progs gdisk
+	dnf5 install -y "${installer_runtime_packages[@]}"
 	dnf5 clean all
 else
-	dnf install -y ntfs-3g parted btrfs-progs gdisk
+	dnf install -y "${installer_runtime_packages[@]}"
 	dnf clean all
 fi
 # Reproducibility anchor: these payload tools float on upstream (no EVR
 # pins — old Fedora builds are dropped, so pins would rot). Record exactly
-# what resolved so an NTFS-shrink behavior change bisects to a NEVRA.
-rpm -q --queryformat '%{NAME}-%{EPOCH}:%{VERSION}-%{RELEASE}.%{ARCH}\n' ntfs-3g parted btrfs-progs gdisk
+# what resolved so an installer behavior change bisects to a NEVRA.
+rpm -q --queryformat '%{NAME}-%{EPOCH}:%{VERSION}-%{RELEASE}.%{ARCH}\n' \
+	ntfs-3g parted btrfs-progs gdisk dosfstools e2fsprogs xfsprogs \
+	cryptsetup tpm2-tools mokutil efibootmgr
 
 SOURCE_TAG=${SOURCE_TAG:?}
 BASE_IMAGE=${BASE_IMAGE:?}
