@@ -35,9 +35,7 @@ PROGRAM_PACKAGES = {
     "resize2fs": "e2fsprogs",
     "efibootmgr": "efibootmgr",
     "sgdisk": "gdisk",
-    "konsole": "konsole",
     "mokutil": "mokutil",
-    "nmcli": "NetworkManager",
     "ntfsfix": "ntfs-3g",
     "ntfsresize": "ntfs-3g",
     "openssl": "openssl",
@@ -50,14 +48,8 @@ PROGRAM_PACKAGES = {
 
 # Base-image essentials and payload-local binaries: no image layer needs to
 # install these, because every Fedora base (including fedora-bootc) carries
-# them or installer/build.sh builds/installs them itself.
-BASE_PROVIDED_PACKAGES = {
-    "bash",
-    "bootc",
-    "coreutils",
-    "kyth-installer-exec",
-    "systemd",
-}
+# them or installer/build.sh builds/installs them itself. NetworkManager is
+# here for nmcli: both bases ship it, so the payload must not add it.
 BASE_PROVIDED_PROGRAMS = {
     "bash": "bash",
     "bootc": "bootc",
@@ -68,11 +60,19 @@ BASE_PROVIDED_PROGRAMS = {
     "kyth-installer-exec": "kyth-installer-exec",
     "localectl": "systemd",
     "mkdir": "coreutils",
+    "nmcli": "NetworkManager",
     "sh": "bash",
     "sha256sum": "coreutils",
     "systemctl": "systemd",
     "systemd-cryptenroll": "systemd",
     "timedatectl": "systemd",
+}
+
+# Optional UI: the Wi-Fi passphrase prompt opens Konsole when the live session
+# has one and reports a clear failure when it does not, so the payload does not
+# install a terminal emulator for it.
+OPTIONAL_PROGRAMS = {
+    "konsole": "konsole",
 }
 
 
@@ -178,7 +178,7 @@ class InstallerEntrypointTests(unittest.TestCase):
             )
 
         self.assertGreater(len(programs), 20, "installer programs were not discovered")
-        mapping = {**PROGRAM_PACKAGES, **BASE_PROVIDED_PROGRAMS}
+        mapping = {**PROGRAM_PACKAGES, **BASE_PROVIDED_PROGRAMS, **OPTIONAL_PROGRAMS}
         unmapped = sorted(programs - set(mapping))
         self.assertEqual(
             [],
@@ -195,13 +195,28 @@ class InstallerEntrypointTests(unittest.TestCase):
                 break
             body.append(line.split("#", 1)[0])
         packages = set(" ".join(body).split())
-        required = {mapping[program] for program in programs} - BASE_PROVIDED_PACKAGES
+        # Only genuinely required programs pull a package into the image;
+        # base-provided and optional tools never do.
+        required = {
+            PROGRAM_PACKAGES[program]
+            for program in programs
+            if program in PROGRAM_PACKAGES
+        }
         missing = sorted(package for package in required if package not in packages)
         self.assertEqual(
             [],
             missing,
             "the live payload must install the tools the installer executes",
         )
+        # Base-provided and optional-UI packages stay out of the ISO: the
+        # installer must not carry a second NetworkManager or a terminal
+        # emulator for a dialog.
+        for package in ("NetworkManager", "konsole", "kde-cli-tools"):
+            self.assertNotIn(
+                package,
+                packages,
+                "base-provided or optional UI packages must not grow the payload",
+            )
         # The payload installs them before it installs the launcher, because
         # the launcher needs them before any UI exists.
         self.assertLess(

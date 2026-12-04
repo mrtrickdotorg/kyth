@@ -9,15 +9,17 @@ source /src/build_files/scripts/lib/plymouth-initrd-checks.sh
 # shellcheck source=build_files/scripts/lib/dracut-modules.sh disable=SC1091
 source /src/build_files/scripts/lib/dracut-modules.sh
 
-# Tools the installer payload executes by absolute path. The live ISO
-# inherits a desktop base image, but the offline ISO builds on a minimal
-# fedora-bootc root — so neither may depend on the base happening to carry
-# them. The launcher itself needs util-linux (flock/runuser/install) and
-# openssl before any UI exists; the daemon and kyth-installer-exec then need
-# the partitioning, filesystem, encryption, TPM, Secure Boot, account, and
-# Wi-Fi helpers below. Installing them here is idempotent when present.
-# tests/test_kyth_installer_entrypoints.py keeps this list in sync with the
-# programs the Rust installer actually invokes.
+# Tools the installer payload executes by absolute path, minus what both base
+# images already guarantee. The live ISO inherits a desktop base image and the
+# offline ISO builds on a minimal fedora-bootc root; everything below is a
+# required path in the installer (partitioning, filesystems, encryption, TPM,
+# Secure Boot, account/SELinux setup) that neither base is assumed to carry.
+# Installing them here is idempotent when present.
+# Intentionally absent: NetworkManager (both bases ship it) and the optional
+# Konsole/kdialog prompts, which must not grow the ISO. The Wi-Fi passphrase
+# prompt reports an error when no terminal is installed instead of pulling one
+# in. tests/test_kyth_installer_entrypoints.py keeps this list in sync with
+# the programs the Rust installer must reach.
 installer_runtime_packages=(
 	# Launcher root-session orchestration.
 	util-linux openssl
@@ -29,9 +31,6 @@ installer_runtime_packages=(
 	mokutil efibootmgr
 	# Target user/account and SELinux labelling of the installed tree.
 	shadow-utils policycoreutils
-	# Live-session helpers: kdialog/zenity failure dialogs and the Konsole
-	# Wi-Fi passphrase prompt the unprivileged shell opens.
-	kde-cli-tools konsole NetworkManager
 )
 if command -v dnf5 >/dev/null 2>&1; then
 	dnf5 install -y "${installer_runtime_packages[@]}"
