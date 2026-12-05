@@ -207,12 +207,14 @@ else
 		echo "Installer shell transport tests failed" >&2
 		exit 1
 	}
-	# Both transports frame their answer with the same response-head parser.
-	# Pin its own boundaries (status, Content-Length, truncation, header cap)
-	# so the shared framing is exercised directly, not only through the stream.
+	# Both transports frame their answer with the same response-head parser,
+	# and the event stream bounds a silent daemon at 60 head polls and 1800
+	# silent body reads like the Slint shell. Pin those boundaries (status,
+	# Content-Length, truncation, header cap, stalls) so the shared framing is
+	# exercised directly, not only through the stream.
 	# Pure: no display, daemon or root.
-	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-shell response_head_tests) || {
-		echo "Installer shell response-head tests failed" >&2
+	(umask 022 && cargo test --quiet --manifest-path src/kyth-installer-web/src-tauri/Cargo.toml --bin kyth-installer-shell stream_framing_tests) || {
+		echo "Installer shell stream framing tests failed" >&2
 		exit 1
 	}
 	# The legacy Slint client shares the stream contract in kyth-shared: a

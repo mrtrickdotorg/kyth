@@ -135,6 +135,7 @@ class InstallerTauriShellTests(unittest.TestCase):
     def test_event_stream_refusals_and_truncation_reach_the_ui(self):
         rust = SHELL_RS.read_text()
         stream = rust.split("fn start_socket_stream(", 1)[1].split("\nfn ", 1)[0]
+        body = rust.split("fn drive_event_stream", 1)[1].split("\nfn ", 1)[0]
         # The daemon answers /api/stream with 200 + SSE, or a refusal — 403
         # for a stale session, 503 when the stream slots are full, as Python
         # send_error pages; a JSON 409 is handled as a defensive shape.
@@ -144,11 +145,27 @@ class InstallerTauriShellTests(unittest.TestCase):
         head = rust.split("fn read_response_head(", 1)[1].split("\nfn ", 1)[0]
         self.assertIn("let status = status_line", head)
         self.assertIn("read_response_head(HeadPolicy::STREAM", stream)
-        self.assertLess(stream.index("let status = head.status"), stream.index('strip_prefix("data: ")'))
+        self.assertLess(
+            stream.index("let status = head.status"),
+            stream.index("drive_event_stream(&mut reader"),
+        )
         self.assertIn("if status != 200 {", stream)
         self.assertIn("return Err(stream_refusal_message(", stream)
         self.assertIn("&String::from_utf8_lossy(&body)", stream)
         self.assertIn("installer_stream::{stream_event_is_terminal, stream_refusal_message}", rust)
+        # A daemon that accepts the connection and then goes quiet must not
+        # hang the window: the same 60-poll head budget and 1800-silent-read
+        # body budget as the Slint shell, with traffic resetting the body.
+        self.assertIn("const MAX_STREAM_HEAD_POLLS: usize = 60;", rust)
+        self.assertIn("max_stall_polls", head)
+        self.assertIn("StalledBeforeStatus", rust)
+        self.assertIn("StalledDuringHeaders", rust)
+        self.assertIn("did not answer the event-stream request", stream)
+        self.assertIn("did not finish sending its HTTP {status} response headers", stream)
+        self.assertIn("const MAX_STREAM_SILENT_READS: usize = 1800;", rust)
+        self.assertIn("silent_reads >= MAX_STREAM_SILENT_READS", body)
+        self.assertIn('strip_prefix("data: ")', body)
+        self.assertIn("stopped delivering updates before reporting a result", body)
         # The wording is shared with the Slint shell, so one builder handles
         # what the daemon actually sends: Python's send_error answers 403
         # (stale session) and 503 (stream slots full) with an HTML page, which
@@ -160,8 +177,8 @@ class InstallerTauriShellTests(unittest.TestCase):
         self.assertIn("another window", shared)
         # An event stream that ends without a terminal event is a failure, not
         # a clean finish; a deliberate stop (cancel or re-subscribe) is not.
-        self.assertIn("stream_event_is_terminal(&event)", stream)
-        self.assertIn("ended before reporting a result", stream)
+        self.assertIn("stream_event_is_terminal(&event)", body)
+        self.assertIn("ended before reporting a result", body)
         self.assertIn('Some("done" | "error")', shared)
         # The stream thread forwards the message to the webview, which shows
         # it instead of a generic interruption notice.

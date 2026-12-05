@@ -284,6 +284,10 @@ enum HeadError {
     ClosedBeforeStatus,
     /// The peer closed while sending headers; carries the status already read.
     ClosedDuringHeaders(u16),
+    /// The peer stayed silent past its liveness-poll budget before a status.
+    StalledBeforeStatus,
+    /// The peer stalled while sending headers; carries the status already read.
+    StalledDuringHeaders(u16),
     /// The status line carried no numeric status code.
     InvalidStatus(String),
     /// A `Content-Length` that is not a number (one-shot framing only).
@@ -297,39 +301,62 @@ enum HeadError {
 /// not verbose.
 const MAX_RESPONSE_HEADERS: usize = 64;
 
+/// The stream's 1 s read timeout is a liveness poll. The Slint shell has always
+/// given a silent peer 60 polls to answer and 1800 polls of silence on the
+/// event body; the Tauri shell must not wait forever on a daemon that accepts
+/// the connection and then goes quiet.
+const MAX_STREAM_HEAD_POLLS: usize = 60;
+const MAX_STREAM_SILENT_READS: usize = 1800;
+
 /// Framing differences between the two readers. The one-shot path has always
 /// rejected a malformed length immediately and put no ceiling on the header
 /// count; the event stream treats a malformed length as "no bounded refusal
-/// body" and caps the head so a wedged peer cannot stream headers forever.
+/// body", caps the head so a wedged peer cannot stream headers forever, and
+/// bounds a silent peer with liveness polls.
 #[derive(Debug, Clone, Copy)]
 struct HeadPolicy {
     max_headers: usize,
     reject_malformed_length: bool,
+    /// Silent polls a peer gets per head stage. The one-shot path blocks on its
+    /// own read timeout, so its closure never reports a poll.
+    max_stall_polls: usize,
 }
 
 impl HeadPolicy {
     const REQUEST: Self = Self {
         max_headers: usize::MAX,
         reject_malformed_length: true,
+        max_stall_polls: usize::MAX,
     };
 
     const STREAM: Self = Self {
         max_headers: MAX_RESPONSE_HEADERS,
         reject_malformed_length: false,
+        max_stall_polls: MAX_STREAM_HEAD_POLLS,
     };
 }
 
-/// Read one line: `Ok(true)` when `line` was filled, `Ok(false)` when the peer
-/// closed, `Err` when the transport failed. `policy` carries the one-shot or
-/// event-stream framing rules, while the caller owns the read policy: one-shot
-/// requests block, the stream keeps its 1 s liveness poll and stop handling.
+/// Read one line: `StreamLine` reports a filled `line`, one liveness-poll
+/// timeout that left a partial frame in place, or a close. `policy` carries the
+/// one-shot or event-stream framing rules, while the caller owns the read
+/// policy: one-shot requests block, the stream polls and handles its stop flag.
 fn read_response_head(
     policy: HeadPolicy,
-    mut next_line: impl FnMut(HeadStage, &mut String) -> Result<bool, String>,
+    mut next_line: impl FnMut(HeadStage, &mut String) -> Result<StreamLine, String>,
 ) -> Result<ResponseHead, HeadError> {
     let mut status_line = String::new();
-    if !next_line(HeadStage::StatusLine, &mut status_line).map_err(HeadError::Read)? {
-        return Err(HeadError::ClosedBeforeStatus);
+    let mut status_polls = 0_usize;
+    loop {
+        match next_line(HeadStage::StatusLine, &mut status_line).map_err(HeadError::Read)? {
+            StreamLine::Line => break,
+            StreamLine::Timeout => {
+                status_polls += 1;
+                if status_polls > policy.max_stall_polls {
+                    return Err(HeadError::StalledBeforeStatus);
+                }
+            }
+            StreamLine::Eof => return Err(HeadError::ClosedBeforeStatus),
+        }
     }
     let status = status_line
         .split_whitespace()
@@ -338,15 +365,29 @@ fn read_response_head(
         .ok_or_else(|| HeadError::InvalidStatus(status_line.trim().to_string()))?;
     let mut content_length = ContentLength::Absent;
     let mut header_line = String::new();
-    for _ in 0..policy.max_headers {
-        if !next_line(HeadStage::Headers, &mut header_line).map_err(HeadError::Read)? {
-            return Err(HeadError::ClosedDuringHeaders(status));
+    let mut header_count = 0_usize;
+    let mut header_polls = 0_usize;
+    loop {
+        match next_line(HeadStage::Headers, &mut header_line).map_err(HeadError::Read)? {
+            StreamLine::Line => {}
+            StreamLine::Timeout => {
+                header_polls += 1;
+                if header_polls > policy.max_stall_polls {
+                    return Err(HeadError::StalledDuringHeaders(status));
+                }
+                continue;
+            }
+            StreamLine::Eof => return Err(HeadError::ClosedDuringHeaders(status)),
         }
         if header_line.trim().is_empty() {
             return Ok(ResponseHead {
                 status,
                 content_length,
             });
+        }
+        header_count += 1;
+        if header_count >= policy.max_headers {
+            return Err(HeadError::TooManyHeaders(status));
         }
         if let Some(value) = header_line.trim().strip_prefix("Content-Length:") {
             content_length = match value.trim().parse::<usize>() {
@@ -359,7 +400,6 @@ fn read_response_head(
         }
         header_line.clear();
     }
-    Err(HeadError::TooManyHeaders(status))
 }
 
 fn read_http_response<R: Read>(stream: R) -> Result<InstallerResponse, String> {
@@ -369,7 +409,11 @@ fn read_http_response<R: Read>(stream: R) -> Result<InstallerResponse, String> {
             HeadStage::StatusLine => format!("could not read installer response: {err}"),
             HeadStage::Headers => format!("could not read installer headers: {err}"),
         })?;
-        Ok(read > 0)
+        Ok(if read > 0 {
+            StreamLine::Line
+        } else {
+            StreamLine::Eof
+        })
     })
     .map_err(|error| match error {
         HeadError::Read(message) => message,
@@ -377,6 +421,14 @@ fn read_http_response<R: Read>(stream: R) -> Result<InstallerResponse, String> {
         HeadError::ClosedDuringHeaders(_) => {
             "could not read installer headers: installer response ended before its headers"
                 .to_string()
+        }
+        // The one-shot transport blocks on its own read timeout, so a poll
+        // budget never applies to it; these arms keep the match total.
+        HeadError::StalledBeforeStatus => {
+            "the installer service did not answer the request".to_string()
+        }
+        HeadError::StalledDuringHeaders(status) => {
+            format!("the installer service stopped sending its HTTP {status} response headers")
         }
         HeadError::InvalidStatus(_) => "installer returned an invalid HTTP status".to_string(),
         HeadError::InvalidContentLength(_) => "invalid installer response length".to_string(),
@@ -480,29 +532,38 @@ fn installer_request(
     }
 }
 
-/// Read one line from the event stream, treating the 1 s read timeout as a
-/// liveness poll: `Ok(false)` means the stream ended or the shell asked to
-/// stop, and only real I/O failures return `Err`. Partial frames stay in
-/// `line` across timeouts instead of being dropped.
+/// One line of the event stream. The 1 s read timeout is a liveness poll, not
+/// a failure; a partial frame survives it because the caller keeps appending
+/// to the same buffer.
+#[derive(Debug, Clone, Copy)]
+enum StreamLine {
+    Line,
+    Timeout,
+    Eof,
+}
+
+/// Read one line from the event stream. Only real I/O failures return `Err`; a
+/// timeout is reported so the caller can decide whether the pause is still
+/// tolerable, and a stop request reports a close instead of a stall so a cancel
+/// is never mistaken for a silent daemon.
 fn read_stream_line<R: BufRead>(
     reader: &mut R,
     line: &mut String,
     stop: &AtomicBool,
-) -> Result<bool, String> {
-    loop {
-        match reader.read_line(line) {
-            Ok(0) => return Ok(false),
-            Ok(_) => return Ok(true),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(false);
-                }
+) -> Result<StreamLine, String> {
+    match reader.read_line(line) {
+        Ok(0) => Ok(StreamLine::Eof),
+        Ok(_) => Ok(StreamLine::Line),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(StreamLine::Eof);
             }
-            Err(err) => return Err(format!("could not read installer stream: {err}")),
+            Ok(StreamLine::Timeout)
         }
+        Err(err) => Err(format!("could not read installer stream: {err}")),
     }
 }
 
@@ -519,6 +580,46 @@ fn stream_end_result(
     } else {
         Err(message())
     }
+}
+
+/// Drive the SSE body until a terminal event, a stop, or the peer closes. Only
+/// consecutive silent reads are counted: the daemon keepalives an event-quiet
+/// install every 15 s, and a budget that counted traffic would fail a healthy
+/// installation after half an hour of waiting.
+fn drive_event_stream<R: BufRead>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    mut emit: impl FnMut(serde_json::Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut event_line = String::new();
+    let mut terminal = false;
+    let mut silent_reads = 0_usize;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if silent_reads >= MAX_STREAM_SILENT_READS {
+            return Err("The installer event stream stopped delivering updates before reporting a result, so the installation may have stopped without finishing.".to_string());
+        }
+        match read_stream_line(reader, &mut event_line, stop)? {
+            StreamLine::Timeout => {
+                silent_reads += 1;
+                continue;
+            }
+            StreamLine::Eof => break,
+            StreamLine::Line => silent_reads = 0,
+        }
+        if let Some(payload) = event_line.strip_prefix("data: ") {
+            let event: serde_json::Value = serde_json::from_str(payload.trim())
+                .map_err(|err| format!("invalid installer event: {err}"))?;
+            terminal |= stream_event_is_terminal(&event);
+            emit(event)?;
+        }
+        event_line.clear();
+    }
+    stream_end_result(stop, terminal, || {
+        "The installer event stream ended before reporting a result, so the installation may have stopped without finishing.".to_string()
+    })
 }
 
 fn start_socket_stream(
@@ -560,6 +661,16 @@ fn start_socket_stream(
                     "The installer service closed the event stream while sending its HTTP {status} response headers."
                 )
             });
+        }
+        Err(HeadError::StalledBeforeStatus) => {
+            return Err(
+                "The installer service did not answer the event-stream request.".to_string(),
+            );
+        }
+        Err(HeadError::StalledDuringHeaders(status)) => {
+            return Err(format!(
+                "The installer service did not finish sending its HTTP {status} response headers."
+            ));
         }
         Err(HeadError::InvalidStatus(line)) => {
             return Err(format!(
@@ -604,26 +715,9 @@ fn start_socket_stream(
     // A 200 response is the event stream. The daemon closes it immediately
     // after forwarding a terminal event, so any other close means the install
     // stopped reporting and the UI must not be left waiting at 0 %.
-    let mut event_line = String::new();
-    let mut terminal = false;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if !read_stream_line(&mut reader, &mut event_line, &stop)? {
-            break;
-        }
-        if let Some(payload) = event_line.strip_prefix("data: ") {
-            let event: serde_json::Value = serde_json::from_str(payload.trim())
-                .map_err(|err| format!("invalid installer event: {err}"))?;
-            terminal |= stream_event_is_terminal(&event);
-            app.emit("installer-event", event)
-                .map_err(|err| format!("could not deliver installer event: {err}"))?;
-        }
-        event_line.clear();
-    }
-    stream_end_result(&stop, terminal, || {
-        "The installer event stream ended before reporting a result, so the installation may have stopped without finishing.".to_string()
+    drive_event_stream(&mut reader, &stop, |event| {
+        app.emit("installer-event", event)
+            .map_err(|err| format!("could not deliver installer event: {err}"))
     })
 }
 
@@ -858,17 +952,17 @@ mod transport_tests {
 }
 
 #[cfg(test)]
-mod response_head_tests {
+mod stream_framing_tests {
     use super::*;
 
     fn head(policy: HeadPolicy, lines: &[&str]) -> Result<ResponseHead, HeadError> {
         let mut lines = lines.iter();
         read_response_head(policy, |_, line| {
             let Some(next) = lines.next() else {
-                return Ok(false);
+                return Ok(StreamLine::Eof);
             };
             line.push_str(next);
-            Ok(true)
+            Ok(StreamLine::Line)
         })
     }
 
@@ -1008,5 +1102,152 @@ mod response_head_tests {
         assert!(stream_end_result(&stop, true, || "failed".to_string()).is_ok());
         let stopped = AtomicBool::new(true);
         assert!(stream_end_result(&stopped, false, || "failed".to_string()).is_ok());
+    }
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        Line(&'static str),
+        Timeout,
+    }
+
+    fn scripted_head(policy: HeadPolicy, steps: &[Step]) -> Result<ResponseHead, HeadError> {
+        let mut steps = steps.iter();
+        read_response_head(policy, |_, line| match steps.next() {
+            Some(Step::Line(text)) => {
+                line.push_str(text);
+                Ok(StreamLine::Line)
+            }
+            Some(Step::Timeout) => Ok(StreamLine::Timeout),
+            None => Ok(StreamLine::Eof),
+        })
+    }
+
+    #[test]
+    fn a_silent_head_is_bounded_like_the_slint_shell() {
+        // 60 one-second polls are tolerated; the 61st fails the stage.
+        let mut tolerated = vec![Step::Timeout; MAX_STREAM_HEAD_POLLS];
+        tolerated.push(Step::Line("HTTP/1.1 200 OK\r\n"));
+        tolerated.push(Step::Line("\r\n"));
+        assert_eq!(
+            scripted_head(HeadPolicy::STREAM, &tolerated)
+                .expect("sixty silent polls are still allowed")
+                .status,
+            200
+        );
+
+        let silent = vec![Step::Timeout; MAX_STREAM_HEAD_POLLS + 1];
+        assert!(matches!(
+            scripted_head(HeadPolicy::STREAM, &silent),
+            Err(HeadError::StalledBeforeStatus)
+        ));
+
+        let mut stalled_headers = vec![Step::Line("HTTP/1.1 503 Service Unavailable\r\n")];
+        stalled_headers.extend(vec![Step::Timeout; MAX_STREAM_HEAD_POLLS + 1]);
+        assert!(matches!(
+            scripted_head(HeadPolicy::STREAM, &stalled_headers),
+            Err(HeadError::StalledDuringHeaders(503))
+        ));
+
+        // The one-shot transport blocks on its own read timeout and carries no
+        // poll budget, so a scripted silence there is only ever a close.
+        assert!(matches!(
+            scripted_head(HeadPolicy::REQUEST, &silent),
+            Err(HeadError::ClosedBeforeStatus)
+        ));
+    }
+
+    #[derive(Clone)]
+    enum Probe {
+        Timeout,
+        Data(&'static str),
+    }
+
+    /// A BufRead that can time out on demand, so the stream's liveness poll is
+    /// exercised without waiting or opening a socket.
+    struct ProbeStream {
+        probes: std::vec::IntoIter<Probe>,
+        pending: &'static [u8],
+    }
+
+    impl ProbeStream {
+        fn new(probes: Vec<Probe>) -> Self {
+            Self {
+                probes: probes.into_iter(),
+                pending: &[],
+            }
+        }
+    }
+
+    impl std::io::Read for ProbeStream {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let pending = self.fill_buf()?;
+            let take = pending.len().min(buffer.len());
+            buffer[..take].copy_from_slice(&pending[..take]);
+            self.consume(take);
+            Ok(take)
+        }
+    }
+
+    impl std::io::BufRead for ProbeStream {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            loop {
+                if !self.pending.is_empty() {
+                    return Ok(self.pending);
+                }
+                match self.probes.next() {
+                    Some(Probe::Data(text)) => self.pending = text.as_bytes(),
+                    Some(Probe::Timeout) => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                    }
+                    None => return Ok(&[]),
+                }
+            }
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.pending = &self.pending[amount..];
+        }
+    }
+
+    #[test]
+    fn a_silent_event_stream_trips_the_silent_read_budget() {
+        let stop = AtomicBool::new(false);
+        let mut reader = ProbeStream::new(vec![Probe::Timeout; MAX_STREAM_SILENT_READS + 1]);
+        let error = drive_event_stream(&mut reader, &stop, |_| Ok(()))
+            .expect_err("a silent stream must not wait forever");
+        assert_eq!(
+            error,
+            "The installer event stream stopped delivering updates before reporting a result, so the installation may have stopped without finishing."
+        );
+    }
+
+    #[test]
+    fn an_event_line_resets_the_silent_read_budget() {
+        let stop = AtomicBool::new(false);
+        let mut probes = vec![Probe::Timeout; MAX_STREAM_SILENT_READS - 1];
+        probes.push(Probe::Data("data: {\"type\":\"progress\"}\n\n"));
+        probes.extend(vec![Probe::Timeout; MAX_STREAM_SILENT_READS - 1]);
+        let mut reader = ProbeStream::new(probes);
+        let error = drive_event_stream(&mut reader, &stop, |_| Ok(()))
+            .expect_err("the stream ends without a terminal event");
+        // Traffic resets the budget: this close is an ordinary truncation, not
+        // a half-hour of silence.
+        assert_eq!(
+            error,
+            "The installer event stream ended before reporting a result, so the installation may have stopped without finishing."
+        );
+    }
+
+    #[test]
+    fn a_terminal_event_still_finishes_the_stream_cleanly() {
+        let stop = AtomicBool::new(false);
+        let mut reader = ProbeStream::new(vec![Probe::Data("data: {\"type\":\"done\"}\n\n")]);
+        let mut emitted = 0_usize;
+        drive_event_stream(&mut reader, &stop, |_| {
+            emitted += 1;
+            Ok(())
+        })
+        .expect("a terminal event ends the stream cleanly");
+        assert_eq!(emitted, 1);
     }
 }
