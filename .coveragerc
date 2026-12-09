@@ -1,5 +1,14 @@
 [run]
 branch = True
+# Pin the C trace core everywhere. Coverage 7.9.1+ selects the sysmon core by
+# default on Python 3.14, and its branch-arc resolver (sysmon.py
+# BranchArcResolver) recurses until RecursionError on the full suite under
+# Python 3.14 -- the failure CI hit on the ubuntu-26.04 runner image, where
+# coverage then reported the installer's trusted-executable guard as refusing
+# /usr/bin/echo. ctrace measures the same branches with a flat tracer and no
+# resolver, so the gates stay identical without the recursion. On Python 3.12
+# ctrace was already the default, so local behaviour does not change.
+core = ctrace
 source =
     src/kyth-installer/kyth_installer
     src/kyth_shared/kyth_shared

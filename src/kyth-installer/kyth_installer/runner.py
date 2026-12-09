@@ -119,7 +119,13 @@ def _validate_executable(executable: str) -> str:
         os.path.dirname(real) not in _TRUSTED_EXECUTABLE_DIRS
         or os.path.basename(real) not in _ALLOWED_EXECUTABLES
     ):
-        raise RuntimeError(f"Refusing executable outside trusted system paths: {executable}")
+        # Name the resolved path too: a refusal of an allowed /usr/bin program
+        # is otherwise indistinguishable from a symlink that leads outside the
+        # trusted directories, and the log is the only evidence a CI run leaves.
+        raise RuntimeError(
+            f"Refusing executable outside trusted system paths: {executable} "
+            f"(resolves to {real})"
+        )
     return real
 
 
