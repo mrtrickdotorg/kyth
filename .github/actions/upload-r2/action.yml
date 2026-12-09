@@ -71,6 +71,16 @@ runs:
         # so the CLI never inherits a region R2 rejects.
         AWS_DEFAULT_REGION: auto
         AWS_REGION: auto
+        # aws-cli v2.23.0 switched the S3 client to "default integrity
+        # protections": every PutObject/UploadPart gets a CRC64NVME checksum
+        # unless told otherwise. R2 does not implement CRC64NVME, so the
+        # 2026-12-09 publish stored all ~1k parts of the 8 GiB ISO and then
+        # died in CompleteMultipartUpload with InvalidPart ("one or more of
+        # the specified parts could not be found"). The sidecars passed only
+        # because they are single-part puts under 8 MiB. R2 accepts the legacy
+        # part uploads, so keep checksums to the operations that require them.
+        AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+        AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         R2_ENDPOINT_URL: ${{ inputs.r2-endpoint-url }}
         R2_ACCOUNT_ID: ${{ inputs.r2-account-id }}
         ISO_BASENAME: ${{ inputs.iso-basename }}
@@ -79,6 +89,11 @@ runs:
         BUCKET: ${{ inputs.bucket }}
       run: |
         set -euo pipefail
+
+        # The checksum default above is version-dependent (v2.23.0+), and a
+        # runner image bump is exactly how it arrived unnoticed. Record what
+        # the runner actually gave us so the next publish failure is readable.
+        aws --version
 
         if [[ -n "${R2_ENDPOINT_URL:-}" ]]; then
           R2_ENDPOINT="${R2_ENDPOINT_URL%/}"
