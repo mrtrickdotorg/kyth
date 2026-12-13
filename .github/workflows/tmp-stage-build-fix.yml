@@ -1,7 +1,10 @@
 name: Temp stage build gate fix
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [testing]
+    paths:
+      - '.ci-trigger/**'
 
 permissions:
   contents: write
