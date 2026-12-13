@@ -15,18 +15,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Fetch failed job logs
+      - name: Fetch failed job log slice
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for JOB in 151155755403 151155754898; do
-            echo "===== JOB ${JOB} ====="
-            curl -sS -L -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB}/logs" -o "/tmp/${JOB}.log"
-            wc -l "/tmp/${JOB}.log"
-            echo "---- markers ----"
-            grep -nE '==> |rror|FAIL|Traceback|not ok|failed|assert' "/tmp/${JOB}.log" | tail -n 50 || true
-            echo "---- tail ----"
-            tail -n 25 "/tmp/${JOB}.log" | sed 's/\r//'
-          done
+          JOB=151155755403
+          curl -sS -L -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB}/logs" -o "/tmp/${JOB}.log"
+          wc -l "/tmp/${JOB}.log"
+          sed -n '1795,1830p' "/tmp/${JOB}.log" | sed 's/\r//'
