@@ -1,0 +1,32 @@
+name: Temp fetch failed step logs
+
+on:
+  push:
+    branches: [testing]
+    paths:
+      - '.ci-trigger/**'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch failed job logs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for JOB in $(tr ',' ' ' < .ci-trigger/go); do
+            echo "===== JOB ${JOB} ====="
+            curl -sS -L -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB}/logs" -o "/tmp/${JOB}.log"
+            wc -l "/tmp/${JOB}.log"
+            echo "---- markers ----"
+            grep -nE '==> |rror|FAIL|Traceback|not ok|failed|assert' "/tmp/${JOB}.log" | tail -n 60 || true
+            echo "---- tail ----"
+            tail -n 30 "/tmp/${JOB}.log" | sed 's/\r//'
+          done
