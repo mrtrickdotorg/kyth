@@ -29,7 +29,12 @@ class DestinationBuildGateContracts(unittest.TestCase):
         self.assertIn("if: needs.gate.outputs.ok == 'true'", WORKFLOW)
 
     def test_destination_gate_binds_runs_to_validation_workflow_path(self):
-        self.assertEqual(WORKFLOW.count("github.paginate("), 2)
+        # Count inside the destination gate only: the schedule-build gate in
+        # the same file also paginates the Validation workflow's own runs, and
+        # that query is unrelated to the destination preflight contract pinned
+        # here.
+        gate = WORKFLOW.split("  destination_gate:", 1)[1].split("\n  plan:", 1)[0]
+        self.assertEqual(gate.count("github.paginate("), 2)
         self.assertIn("github.rest.actions.listRepoWorkflows", WORKFLOW)
         self.assertIn(
             "workflow.path === '.github/workflows/validation.yml'", WORKFLOW
