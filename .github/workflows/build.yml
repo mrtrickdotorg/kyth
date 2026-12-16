@@ -167,26 +167,34 @@ jobs:
               return;
             }
             if (eventName === 'push') {
-              // Build the pushed commit only after its full Validation workflow
-              // passes. The uncached Tauri shell jobs can take up to 45 minutes
-              // while installing GTK/WebKit packages and compiling Rust; allow
-              // a five-minute buffer before gating a genuinely stuck run.
-              const sha = context.sha;
+              // Build the pushed commit only after its Validation workflow
+              // passes (poll up to 45 minutes, plus a five-minute buffer).
+              // Query workflow by id and page its runs, like schedule does,
+              // so other workflows' push runs cannot fill the first page.
+              const sha = context.sha, branch = context.ref.replace('refs/heads/', '');
               core.setOutput('head_sha', sha);
-              core.setOutput('head_branch', context.ref.replace('refs/heads/', ''));
+              core.setOutput('head_branch', branch);
+              const wf = (await github.paginate(github.rest.actions.listRepoWorkflows,
+                { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 }))
+                .find((w) => w.name === 'Validation' &&
+                  w.path === '.github/workflows/validation.yml' && w.state === 'active');
+              if (!wf) {
+                core.warning(`Push: active Validation workflow not found — gating build for ${sha}`);
+                core.setOutput('ok', 'false');
+                return;
+              }
               const deadline = Date.now() + 55 * 60 * 1000;
               for (;;) {
-                const { data } = await github.rest.actions.listWorkflowRunsForRepo({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  head_sha: sha,
-                  event: 'push',
-                  per_page: 50,
-                });
-                const validation = data.workflow_runs.find((r) => r.name === 'Validation');
-                if (validation && validation.status === 'completed') {
-                  const ok = validation.conclusion === 'success';
-                  core.info(`Validation ${validation.conclusion} for ${sha}${ok ? ' — proceeding' : ' — gating build'}`);
+                const runs = await github.paginate(github.rest.actions.listWorkflowRuns,
+                  { owner: context.repo.owner, repo: context.repo.repo, workflow_id: wf.id,
+                    head_sha: sha, branch, event: 'push', per_page: 100 });
+                // Exact SHA, branch, push event and completed only: another
+                // commit, branch or dispatch must not satisfy the gate.
+                const v = runs.find((r) => r.head_sha === sha && r.head_branch === branch &&
+                  r.event === 'push' && r.status === 'completed');
+                if (v) {
+                  const ok = v.conclusion === 'success';
+                  core.info(`Validation ${v.conclusion} for ${sha}${ok ? ' — proceeding' : ' — gating build'}`);
                   core.setOutput('ok', ok ? 'true' : 'false');
                   core.setOutput('validated', ok ? 'true' : 'false');
                   return;

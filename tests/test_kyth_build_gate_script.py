@@ -222,6 +222,40 @@ def filler_runs(count: int = 250) -> list[dict]:
     ]
 
 
+def push_other_workflow_runs(count: int = 60) -> list[dict]:
+    """Other workflows' push runs for the commit, listed before Validation."""
+    return [
+        {
+            "id": 1000 + i,
+            "name": "CodeQL",
+            "workflow_id": CVE_WORKFLOW["id"],
+            "head_sha": TESTING_SHA,
+            "head_branch": "testing",
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+        }
+        for i in range(1, count + 1)
+    ]
+
+
+def validation_filler_runs(count: int = 120) -> list[dict]:
+    """Unfinished Validation runs for the pushed commit before its result."""
+    return [
+        {
+            "id": 2000 + i,
+            "name": "Validation",
+            "workflow_id": VALIDATION_ID,
+            "head_sha": TESTING_SHA,
+            "head_branch": "testing",
+            "event": "push",
+            "status": "queued",
+            "conclusion": None,
+        }
+        for i in range(1, count + 1)
+    ]
+
+
 def case(
     name: str,
     event_name: str,
@@ -390,6 +424,57 @@ CASES = [
         runs=filler_runs()
         + [validation_run(TESTING_SHA, "testing", event="workflow_dispatch")],
     ),
+    case(
+        "push: Validation succeeded behind other workflow runs for the commit",
+        "push",
+        context={"sha": TESTING_SHA, "ref": "refs/heads/testing"},
+        runs=push_other_workflow_runs()
+        + [validation_run(TESTING_SHA, "testing", event="push")],
+    ),
+    case(
+        "push: Validation succeeded on a later page of Validation runs",
+        "push",
+        context={"sha": TESTING_SHA, "ref": "refs/heads/testing"},
+        runs=validation_filler_runs()
+        + [validation_run(TESTING_SHA, "testing", event="push")],
+    ),
+    case(
+        "push: Validation run is for another branch",
+        "push",
+        context={"sha": TESTING_SHA, "ref": "refs/heads/testing"},
+        runs=push_other_workflow_runs()
+        + [validation_run(TESTING_SHA, "other", event="push")],
+    ),
+    case(
+        "push: Validation workflow is not registered",
+        "push",
+        context={"sha": TESTING_SHA, "ref": "refs/heads/testing"},
+        workflows=[CVE_WORKFLOW],
+        runs=push_other_workflow_runs()
+        + [validation_run(TESTING_SHA, "testing", event="push")],
+    ),
+    case(
+        "push: Validation workflow is disabled",
+        "push",
+        context={"sha": TESTING_SHA, "ref": "refs/heads/testing"},
+        workflows=[
+            CVE_WORKFLOW,
+            {**VALIDATION_WORKFLOW, "state": "disabled_inactivity"},
+        ],
+        runs=push_other_workflow_runs()
+        + [validation_run(TESTING_SHA, "testing", event="push")],
+    ),
+    case(
+        "push: Validation workflow is at an unexpected path",
+        "push",
+        context={"sha": TESTING_SHA, "ref": "refs/heads/testing"},
+        workflows=[
+            CVE_WORKFLOW,
+            {**VALIDATION_WORKFLOW, "path": ".github/workflows/other.yml"},
+        ],
+        runs=push_other_workflow_runs()
+        + [validation_run(TESTING_SHA, "testing", event="push")],
+    ),
     # --- workflow_run: only a successful, non-scheduled Validation passes
     workflow_run_case("workflow_run: Validation succeeded", {}),
     workflow_run_case("workflow_run: Validation failed", {"conclusion": "failure"}),
@@ -518,13 +603,42 @@ class BuildGateScriptTests(unittest.TestCase):
 
     # --- push
     def test_push_passes_only_after_a_successful_validation_for_that_commit(self):
-        self.assert_outputs(
+        for name in (
             "push: Validation succeeded for the pushed commit",
-            ok="true",
-            validated="true",
-            head_sha=TESTING_SHA,
-            head_branch="testing",
-        )
+            "push: Validation succeeded behind other workflow runs for the commit",
+            "push: Validation succeeded on a later page of Validation runs",
+        ):
+            with self.subTest(case=name):
+                self.assert_outputs(
+                    name,
+                    ok="true",
+                    validated="true",
+                    head_sha=TESTING_SHA,
+                    head_branch="testing",
+                )
+
+    def test_push_queries_only_the_validation_workflow_and_pages_its_runs(self):
+        for name in (
+            "push: Validation succeeded for the pushed commit",
+            "push: Validation succeeded behind other workflow runs for the commit",
+            "push: Validation succeeded on a later page of Validation runs",
+        ):
+            with self.subTest(case=name):
+                result = self.result(name)
+                queries = [
+                    call for call in result["calls"] if call[0] == "listWorkflowRuns"
+                ]
+                self.assertTrue(
+                    queries, f"{name}: the push gate did not query the Validation workflow"
+                )
+                for query in queries:
+                    self.assertEqual(
+                        query[1], VALIDATION_ID, f"{name}: unfiltered run query: {query}"
+                    )
+                self.assertNotIn(
+                    "listWorkflowRunsForRepo",
+                    [call[0] for call in result["calls"]],
+                )
 
     def test_push_gates_on_failed_missing_or_unrelated_validation(self):
         failed = self.assert_outputs(
@@ -539,11 +653,25 @@ class BuildGateScriptTests(unittest.TestCase):
             "push: Validation still running at the deadline",
             "push: no Validation run for the pushed commit",
             "push: Validation for the pushed commit came from a manual dispatch",
+            "push: Validation run is for another branch",
         ):
             with self.subTest(case=name):
                 result = self.assert_outputs(name, ok="false", head_sha=TESTING_SHA)
                 self.assertTrue(
                     any("did not finish" in line for line in result["logs"]),
+                    result["logs"],
+                )
+
+    def test_push_gates_when_the_validation_workflow_cannot_be_found(self):
+        for name in (
+            "push: Validation workflow is not registered",
+            "push: Validation workflow is disabled",
+            "push: Validation workflow is at an unexpected path",
+        ):
+            with self.subTest(case=name):
+                result = self.assert_outputs(name, ok="false", head_sha=TESTING_SHA)
+                self.assertTrue(
+                    any("not found" in line for line in result["logs"]),
                     result["logs"],
                 )
 
