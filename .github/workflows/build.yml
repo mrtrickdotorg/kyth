@@ -95,6 +95,7 @@ jobs:
               if (!validationWorkflow) {
                 core.info('Schedule: active Validation workflow not found — GATING');
               }
+              const branches = ['main', 'testing'];
               for (const branch of branches) {
                 const { data: branchData } = await github.rest.repos.getBranch({
                   owner: context.repo.owner,
