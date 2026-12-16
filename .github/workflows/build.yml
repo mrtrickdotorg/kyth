@@ -72,8 +72,29 @@ jobs:
               // through the gate and get built, signed, and published.
               // Resolve both branch tips and require a completed successful
               // Validation run for EACH before proceeding.
-              const branches = ['main', 'testing'];
-              let allOk = true;
+              //
+              // Query the Validation workflow by id instead of paging every
+              // run for the SHA and looking for a matching name. A new branch
+              // tip accumulates runs from every other scheduled workflow (CVE
+              // Scan and Rust Migration Acceptance are daily), so a 50-run
+              // page fills up in days. main@eb6e15cf has 221 runs, and the
+              // only Validation run for it (39957903794, 2026-10-23) fell off
+              // that page — every weekly build since 2026-11-08 logged
+              // "Validation not found" and gated itself off although the run
+              // existed and had passed.
+              const workflows = await github.paginate(
+                github.rest.actions.listRepoWorkflows,
+                { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 }
+              );
+              const validationWorkflow = workflows.find((workflow) =>
+                workflow.name === 'Validation' &&
+                workflow.path === '.github/workflows/validation.yml' &&
+                workflow.state === 'active'
+              );
+              let allOk = Boolean(validationWorkflow);
+              if (!validationWorkflow) {
+                core.info('Schedule: active Validation workflow not found — GATING');
+              }
               for (const branch of branches) {
                 const { data: branchData } = await github.rest.repos.getBranch({
                   owner: context.repo.owner,
@@ -81,16 +102,33 @@ jobs:
                   branch,
                 });
                 const sha = branchData.commit.sha;
-                const { data } = await github.rest.actions.listWorkflowRunsForRepo({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  head_sha: sha,
-                  per_page: 50,
-                });
-                const validation = data.workflow_runs.find((r) => r.name === 'Validation' && r.status === 'completed');
-                const ok = validation && validation.conclusion === 'success';
-                core.info(`Schedule: Validation ${validation ? validation.conclusion : 'not found'} for ${branch}@${sha} — ${ok ? 'ok' : 'GATING'}`);
-                if (!ok) allOk = false;
+                let validation;
+                if (validationWorkflow) {
+                  const runs = await github.paginate(
+                    github.rest.actions.listWorkflowRuns,
+                    {
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      workflow_id: validationWorkflow.id,
+                      head_sha: sha,
+                      branch,
+                      per_page: 100,
+                    }
+                  );
+                  // Exact SHA, exact branch, push event: a run for a
+                  // different commit, a pull_request run for the same SHA, or
+                  // a manual dispatch must never satisfy the gate.
+                  validation = runs.find(
+                    (r) =>
+                      r.head_sha === sha &&
+                      r.head_branch === branch &&
+                      r.event === 'push' &&
+                      r.status === 'completed' &&
+                      r.conclusion === 'success'
+                  );
+                }
+                core.info(`Schedule: Validation ${validation ? validation.conclusion : 'not found'} for ${branch}@${sha} — ${validation ? 'ok' : 'GATING'}`);
+                if (!validation) allOk = false;
               }
               // head_sha/head_branch outputs are unused on the schedule path
               // (plan job checks out each leg's real branch tip); keep them
