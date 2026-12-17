@@ -149,6 +149,22 @@ docs/                   # architecture, security, hardware, validation docs
 - Live ISOs on Cloudflare R2: `kyth-live-latest.iso` / `kyth-live-testing.iso`.
 - GitHub: https://github.com/mrtrickdotorg/kyth
 
+## R2 uploads and aws-cli checksums
+
+R2 does not implement CRC64NVME. Since aws-cli v2.23.0, the S3 client adds
+CRC64NVME checksums to every PutObject/UploadPart by default. The symptom is:
+the small sidecars upload fine, the 8 GiB ISO uploads all its parts, then
+`CompleteMultipartUpload` fails with `InvalidPart` ("one or more of the
+specified parts could not be found"). Part size is not the cause: 8 MiB parts
+are inside R2's limits (5 MiB minimum, 10,000 parts maximum).
+
+`.github/actions/upload-r2/action.yml` sets
+`AWS_REQUEST_CHECKSUM_CALCULATION=when_required` and
+`AWS_RESPONSE_CHECKSUM_VALIDATION=when_required` for the upload step. If a
+runner image bump changes the aws-cli checksum default again, read the
+`aws --version` line in the upload step log first and keep those two env vars
+in place. Do not re-diagnose this as a multipart part-size problem.
+
 ## Dev rules
 
 - **Native Hub lifecycle:** keep long-running work in the Rust/Tauri command
