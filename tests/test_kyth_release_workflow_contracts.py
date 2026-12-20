@@ -330,7 +330,27 @@ class ReleaseChainingContracts(unittest.TestCase):
         self.assertIn("eventName === 'push'", gate)
         self.assertIn("head_sha: sha", gate)
         self.assertIn("r.name === 'Validation'", gate)
-        self.assertIn("validation.conclusion === 'success'", gate)
+        # Assert the push gate's invariants, not its variable names: the
+        # Validation workflow is pinned by name and path, and only a completed
+        # push run for the exact SHA and branch can open the gate, on success.
+        push = gate.split("if (eventName === 'push') {", 1)[1].split(
+            "await new Promise((resolve) => setTimeout(resolve, 20000));", 1
+        )[0]
+        self.assertIn("w.name === 'Validation'", push)
+        self.assertIn("w.path === '.github/workflows/validation.yml'", push)
+        self.assertIn("workflow_id: wf.id", push)
+        for invariant in (
+            r"\.head_sha === sha\b",
+            r"\.head_branch === branch\b",
+            r"\.event === 'push'",
+            r"\.status === 'completed'",
+        ):
+            self.assertRegex(push, invariant)
+        self.assertRegex(push, r"const ok = \w+\.conclusion === 'success';")
+        self.assertIn("core.setOutput('ok', ok ? 'true' : 'false');", push)
+        self.assertIn("core.setOutput('validated', ok ? 'true' : 'false');", push)
+        # Every non-success exit from the push path must gate the build.
+        self.assertNotIn("core.setOutput('ok', 'true')", push)
         plan = build.split("  plan:", 1)[1].split("  build_push:", 1)[0]
         self.assertIn('elif [[ "${EVENT_NAME}" == push ]]', plan)
         self.assertIn('echo "head_sha=${HEAD_SHA}" >&3', plan.split("== push ]]", 1)[1])
