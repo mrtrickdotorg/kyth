@@ -11,16 +11,16 @@ set -euo pipefail
 # pinned SHA256 hashes before install. A compromised bootstrap could otherwise
 # point `gpgkey` at an attacker key, subverting all later "verified" installs.
 # Each hash pins one exact build. RPM Fusion does republish these RPMs within
-# a Fedora release (45-2, upstream last-modified 2026-11-03), so a pin
+# a Fedora release (45-4, upstream last-modified 2026-11-24), so a pin
 # goes stale mid-cycle; that fails the build loudly rather than silently
 # installing unverified bytes. Bump by re-downloading the artifact and
 # confirming its SHA256 matches across independent mirrors
 # (download1.rpmfusion.org + the mirrors.rpmfusion.org pool); see
 # https://rpmfusion.org/Configuration.
-#   rpmfusion-free-release-45.noarch.rpm (45-2)
-RPMFUSION_FREE_SHA256="761100efc44f57e16dadec1780582f725028e212593740e955dbc7d5b2de81bb"
-#   rpmfusion-nonfree-release-45.noarch.rpm (45-2)
-RPMFUSION_NONFREE_SHA256="04582bbbb8edf54cc5340d807fb57ae44fea2e8c513b1928a9637b518817328e"
+#   rpmfusion-free-release-45.noarch.rpm (45-4)
+RPMFUSION_FREE_SHA256="6f7f61e77f94f52ff46cd4ecf95302ff4f4409433e8b309eed267249c9f5ab75"
+#   rpmfusion-nonfree-release-45.noarch.rpm (45-4)
+RPMFUSION_NONFREE_SHA256="cb9f9b90d42d19f68aef72b2ebeb5a50899ec0f6ec03a5eb55c0778812a33cbe"
 # Fail loudly: later codec installs must not silently drop freeworld packages
 # when RPM Fusion is missing.
 fedora_release="$(rpm -E %fedora)"
