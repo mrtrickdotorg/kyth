@@ -830,9 +830,11 @@ jobs:
 
       - name: Rechunk final image
         id: rechunk
-        uses: mrtrick37/legacy-rechunk@f95692cb132163cddcf50d6ed024e888ec2ce81a # kyth-clean
+        uses: mrtrick37/legacy-rechunk@360200c570cd6c024daedc5a5483faefe63f4343 # kyth-clean
         with:
-          rechunk: ghcr.io/mrtrick37/legacy-rechunk@sha256:ed2e0c0749cae465284b14c61c2106d7d929d5f270b838f27a251d31fcacf800
+          # Built from the action revision above. The repository moved to the
+          # mrtrickdotorg organization, so new images publish under that owner.
+          rechunk: ghcr.io/mrtrickdotorg/legacy-rechunk@sha256:1864b70cddf01335df80fb7ccfa5661d84bcfbf50a9dda85a60c0a7bb3524f68
           ref: ${{ steps.build_final.outputs.raw_ref }}
           prev-ref: ${{ steps.build_final.outputs.image }}:${{ steps.resolve_tag.outputs.tag }}
           meta: build_files/rechunk-meta.json
