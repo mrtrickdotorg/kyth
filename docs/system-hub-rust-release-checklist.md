@@ -246,9 +246,10 @@ checks/tests for both shells and the Hub shell validation before publishing on
 `testing`. The schedule runs on the repository's default branch; use
 `workflow_dispatch` against `testing` to check that branch before promotion.
 
-Known limitation at the current dependency snapshot: Tauri `2.12.0` / Wry
-`0.57.0` still resolve `glib 0.18.5` through GTK `0.18.2`. The update does not
-clear the reported `glib` security advisory. Keep that advisory open and repeat
-the coordinated compatibility check monthly; do not claim the vulnerability
-is fixed until an upstream-compatible GTK/Tauri stack resolves a fixed `glib`
-version and both shells build with `--locked`.
+Current dependency snapshot: Tauri `2.13.1` / Wry `0.58.3` resolve
+`glib 0.22.11` through GTK `0.19.0` in both shells. That upstream release
+carries the `VariantStrIter` fix, so the vendored `glib 0.18.5` backport and
+its `[patch.crates-io]` override were removed; both shells now take `glib`
+from crates.io. Keep taking the coordinated update whenever the freshness
+check flags one, and never reintroduce a `glib` override without updating
+both shells together.

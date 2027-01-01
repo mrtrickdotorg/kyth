@@ -64,14 +64,6 @@ COPY src/kyth-shared-rs /build/kyth-shared-rs
 # real-repo checkout `cargo test`/check-hub-web-shell.sh build against
 # directly).
 COPY build_files/exe-handler-apps.json /build_files/exe-handler-apps.json
-# glib is a path dependency on the vendored third_party/gtk-glib-0.18.5
-# backport (see src/kyth-hub-web/src-tauri/Cargo.toml). The builder layout is
-# one level shallower than the repo (/build/kyth-hub-web instead of
-# /build/src/kyth-hub-web), so the ../../../third_party path escapes /build
-# and resolves to /third_party — copy it there to match, exactly like
-# build_files/exe-handler-apps.json above, rather than editing the crate
-# (whose path must stay correct for real-repo checkouts).
-COPY third_party/gtk-glib-0.18.5 /third_party/gtk-glib-0.18.5
 WORKDIR /build/kyth-hub-web/src-tauri
 RUN --mount=type=cache,id=kyth-hub-shell-cargo-registry,target=/root/.cargo/registry \
     --mount=type=cache,id=kyth-hub-shell-target,target=/build/kyth-hub-web/src-tauri/target \

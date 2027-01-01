@@ -33,7 +33,6 @@ RUN dnf5 install -y --setopt=install_weak_deps=False --skip-unavailable \
 COPY src/kyth-shared-rs /build/kyth-shared-rs
 COPY build_files/exe-handler-apps.json /build_files/exe-handler-apps.json
 COPY src/kyth-installer-web /build/kyth-installer-web
-COPY third_party/gtk-glib-0.18.5 /third_party/gtk-glib-0.18.5
 RUN : "cache-bust:installer-web=${INSTALLER_BUILD_HASH}"
 WORKDIR /build/kyth-installer-web
 RUN --mount=type=cache,id=kyth-installer-web-npm,target=/root/.npm \
